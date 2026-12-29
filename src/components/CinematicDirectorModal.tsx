@@ -174,6 +174,12 @@ export function CinematicDirectorModal({ engine, lang, onClose }: CinematicDirec
   useEffect(() => {
     if (!engine) return;
     engine.enterDirectorMode();
+    if (typeof document !== 'undefined' && document.fonts?.load) {
+      void Promise.all([
+        document.fonts.load('400 64px "Great Vibes"'),
+        document.fonts.load('600 64px "Cinzel"'),
+      ]).catch(() => {});
+    }
 
     const audio = new CinematicAudio();
     audioRef.current = audio;

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { MechanicalCaliber } from './physics/MechanicalCaliber';
 
 /**
  * NIAPOLOR AM-01 — Abdelkader Bahri Edition
@@ -305,10 +306,13 @@ function createTextures(aniso: number) {
   dbCtx.fillStyle = '#16181c';
   dbCtx.textAlign = 'center';
   dbCtx.textBaseline = 'middle';
-  dbCtx.font = '700 52px "Plus Jakarta Sans", sans-serif';
-  dbCtx.fillText('DESIGNED BY', 512, 82);
-  dbCtx.font = '800 72px "Plus Jakarta Sans", sans-serif';
-  dbCtx.fillText('ABDELKADER BAHRI', 512, 178);
+  dbCtx.font = '700 44px "Plus Jakarta Sans", sans-serif';
+  dbCtx.fillText('DESIGNED BY', 512, 62);
+  dbCtx.font = '800 66px "Plus Jakarta Sans", sans-serif';
+  dbCtx.fillText('ABDELKADER BAHRI', 512, 138);
+  dbCtx.fillStyle = '#252930';
+  dbCtx.font = '700 32px "JetBrains Mono", monospace';
+  dbCtx.fillText('TUNISIA MADE', 512, 206);
   const dialBottomMap = reg(finalizeTex(dbC, true, aniso));
 
   // 9. Left flank italic signature: "Abdelkader Bahri"
@@ -350,7 +354,7 @@ function createTextures(aniso: number) {
   cbCtx.font = '700 44px "Plus Jakarta Sans", sans-serif';
   drawArcText(
     cbCtx,
-    'SWISS TOURBILLON MOVEMENT • TITANIUM GRADE 5 • SAPPHIRE CRYSTAL • 50 METERS • EDITION 01/01',
+    'TUNISIA MADE • TOURBILLON MOVEMENT • TITANIUM GRADE 5 • SAPPHIRE CRYSTAL • 50M • EDITION 01/01',
     512,
     512,
     420,
@@ -1069,6 +1073,8 @@ function makeStrapWeavePanelGeom(
 // ---------------------------------------------------------------------------
 interface PureWatchOptions {
   onOpenCinema?: (lang: Lang) => void;
+  onSwitchModel?: (model: 'am01' | 'am03' | 'cm01', lang: Lang) => void;
+  initialLang?: Lang;
   onDirectorReady?: (adapter: {
     getCanvas(): HTMLCanvasElement;
     enterDirectorMode(): void;
@@ -2770,7 +2776,10 @@ function mountPureWatchAppCore(container: HTMLElement, options?: PureWatchOption
   // =========================================================================
   // 9. INTERACTIVE ARABIC + EN HUD (clean top-left brand, top-right clock/tools, bottom dock)
   // =========================================================================
-  let lang: Lang = 'ar';
+  const caliber = new MechanicalCaliber(true);
+  const prReadoutEl = document.createElement('span');
+  prReadoutEl.style.cssText = 'font-size:11px;color:#FF9233;font-family:"JetBrains Mono",monospace;padding:3px 7px;border-radius:6px;background:rgba(10,10,12,0.85);border:1px solid rgba(255,146,51,0.28);white-space:nowrap;';
+  let lang: Lang = options?.initialLang ?? 'ar';
   let isPlaying = true;
   let exploded = false;
   let explodeProgress = 0;
@@ -2856,7 +2865,23 @@ function mountPureWatchAppCore(container: HTMLElement, options?: PureWatchOption
   const langBtn = mkBtn('EN', true);
   const rotBtn = mkBtn('Auto-Rotate', true);
   const dlBtn = mkBtn('HTML', true);
-  topRight.append(clockEl, rotBtn, dlBtn, langBtn);
+  if (options?.onSwitchModel) {
+    const am03Btn = mkBtn('AM-03', true);
+    am03Btn.style.borderColor = 'rgba(18,184,106,0.55)';
+    am03Btn.style.color = '#12b86a';
+    am03Btn.onmouseenter = () => { am03Btn.style.borderColor = '#12b86a'; };
+    am03Btn.onmouseleave = () => { am03Btn.style.borderColor = 'rgba(18,184,106,0.55)'; };
+    am03Btn.onclick = () => options.onSwitchModel?.('am03', lang);
+    const cm01Btn = mkBtn('CM-01', true);
+    cm01Btn.style.borderColor = 'rgba(77,163,255,0.6)';
+    cm01Btn.style.color = '#7fb7ff';
+    cm01Btn.onmouseenter = () => { cm01Btn.style.borderColor = '#4da3ff'; };
+    cm01Btn.onmouseleave = () => { cm01Btn.style.borderColor = 'rgba(77,163,255,0.6)'; };
+    cm01Btn.onclick = () => options.onSwitchModel?.('cm01', lang);
+    topRight.append(clockEl, cm01Btn, am03Btn, rotBtn, dlBtn, langBtn);
+  } else {
+    topRight.append(clockEl, rotBtn, dlBtn, langBtn);
+  }
   hudTop.append(brandBox, topRight);
 
   const dockWrap = document.createElement('div');
@@ -2932,15 +2957,23 @@ function mountPureWatchAppCore(container: HTMLElement, options?: PureWatchOption
       const slider = document.createElement('input');
       slider.type = 'range';
       slider.min = '0.2';
-      slider.max = '8';
+      slider.max = '12';
       slider.step = '0.2';
       slider.value = String(simSpeed);
-      slider.style.cssText = 'accent-color:#FF8C42;width:150px;';
+      slider.style.cssText = 'accent-color:#FF8C42;width:130px;';
       slider.oninput = () => {
         simSpeed = parseFloat(slider.value);
         lbl.textContent = `${UI_COPY[lang].speed}: ${simSpeed.toFixed(1)}x`;
       };
-      subPop.append(lbl, slider);
+      const windBtn = mkBtn(lang === 'ar' ? 'تعبئة التاج' : 'Wind Crown', true);
+      windBtn.onclick = () => caliber.windCrown(1.4);
+      const shakeBtn = mkBtn(lang === 'ar' ? 'هز الدوّار' : 'Shake Rotor', true);
+      shakeBtn.onclick = () => caliber.shakeRotor(1.3);
+      const drainBtn = mkBtn(lang === 'ar' ? 'تفريغ' : 'Drain', true);
+      drainBtn.onclick = () => caliber.drainReserve();
+      const snap = caliber.getSnapshot();
+      prReadoutEl.textContent = `PR ${Math.round(snap.powerReserve * 100)}% · ${Math.round(snap.amplitudeDeg)}° · ${snap.beatHz.toFixed(1)}Hz`;
+      subPop.append(lbl, slider, windBtn, shakeBtn, drainBtn, prReadoutEl);
     } else {
       subPop.style.display = 'none';
     }
@@ -2983,26 +3016,46 @@ function mountPureWatchAppCore(container: HTMLElement, options?: PureWatchOption
   };
   simBtn.onclick = () => { simPanelOpen = !simPanelOpen; explorerOpen = false; syncLabels(); };
   explorerBtn.onclick = () => { explorerOpen = !explorerOpen; simPanelOpen = false; syncLabels(); };
-  pauseBtn.onclick = () => { isPlaying = !isPlaying; syncLabels(); };
+  pauseBtn.onclick = () => {
+    isPlaying = !isPlaying;
+    caliber.setPaused(!isPlaying);
+    syncLabels();
+  };
   cinemaBtn.onclick = () => { options?.onOpenCinema?.(lang); };
   syncLabels();
 
-  // --- Shared explode positioning & Cinematic Director adapter ---
+  // --- Physically staged disassembly sequence & Cinematic Director adapter ---
+  const am01Stage = (p: number, a: number, b: number) => {
+    const t = THREE.MathUtils.clamp((p - a) / Math.max(0.001, b - a), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
   const applyExplode = (p: number) => {
-    crystalGroup.position.z = 42 * MM * p;
-    bezelGroup.position.z = 30 * MM * p;
-    handsGroup.position.z = 21 * MM * p;
-    dialGroup.position.z = 13 * MM * p;
-    movementGroup.position.z = 4 * MM * p;
+    const sCrown = am01Stage(p, 0.0, 0.34);
+    const sSpringBars = am01Stage(p, 0.04, 0.32);
+    const sStraps = am01Stage(p, 0.24, 0.58);
+    const sCrystal = am01Stage(p, 0.14, 0.46);
+    const sBezel = am01Stage(p, 0.24, 0.58);
+    const sCaseback = am01Stage(p, 0.16, 0.52);
+    const sHands = am01Stage(p, 0.42, 0.74);
+    const sDial = am01Stage(p, 0.52, 0.84);
+    const sMove = am01Stage(p, 0.62, 0.96);
+
+    crystalGroup.position.z = 46 * MM * sCrystal;
+    bezelGroup.position.z = 33 * MM * sBezel;
+    handsGroup.position.z = 23 * MM * sHands;
+    dialGroup.position.z = 14 * MM * sDial;
+    movementGroup.position.z = 4.5 * MM * sMove;
     caseGroup.position.z = 0;
-    casebackGroup.position.z = -20 * MM * p;
-    crownGroup.position.x = 18 * MM * p;
-    springBarTop.position.y = 22.8 * MM + 8.5 * MM * p;
-    springBarBot.position.y = -22.8 * MM - 8.5 * MM * p;
-    strapTop.position.y = 18 * MM * p;
-    strapBot.position.y = -18 * MM * p;
-    claspGroup.position.y = claspBaseY - 18 * MM * p;
-    claspGroup.position.z = claspBaseZ - 10 * MM * p;
+    casebackGroup.position.z = -24 * MM * sCaseback;
+    crownGroup.position.x = 20 * MM * sCrown;
+    springBarTop.position.x = 28 * MM * sSpringBars;
+    springBarTop.position.y = 22.8 * MM;
+    springBarBot.position.x = -28 * MM * sSpringBars;
+    springBarBot.position.y = -22.8 * MM;
+    strapTop.position.y = 18 * MM * sStraps;
+    strapBot.position.y = -18 * MM * sStraps;
+    claspGroup.position.y = claspBaseY - 18 * MM * sStraps;
+    claspGroup.position.z = claspBaseZ - 10 * MM * sStraps;
   };
 
   let directorActive = false;
@@ -3150,11 +3203,10 @@ function mountPureWatchAppCore(container: HTMLElement, options?: PureWatchOption
   };
   options?.onDirectorReady?.(directorAdapter);
 
-  // --- Animation Loop (60fps) ---
+  // --- Real Coupled Horological Physics Loop (60fps) ---
   let rafId = 0;
   let lastNow = performance.now();
   let lastClock = 0;
-  let beatPhase = 0;
   let disposed = false;
 
   const tick = (now: number) => {
@@ -3165,27 +3217,52 @@ function mountPureWatchAppCore(container: HTMLElement, options?: PureWatchOption
 
     if (directorActive) return;
 
-    const d = new Date();
-    if (now - lastClock > 200) {
-      lastClock = now;
-      clockEl.textContent = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+    // Couple camera/watch tilt into automatic gravity-pendulum rotor
+    caliber.setGravityTilt(Math.atan2(camera.position.x, Math.max(0.5, Math.abs(camera.position.z))));
+
+    // Step real differential equations & discrete Swiss-lever escapement
+    const snap = caliber.step(dt, simSpeed);
+
+    // Every rotating component derives strictly from the coupled physical caliber:
+    secondPivot.rotation.z = snap.secondsAngle;
+    minutePivot.rotation.z = snap.minuteAngle;
+    hourPivot.rotation.z = snap.hourAngle;
+
+    tourbillonPivot.rotation.z = snap.secondsAngle;
+    balancePivot.rotation.z = snap.balanceAngle;
+    rotorPivot.rotation.z = snap.rotorAngle;
+    crownPivot.rotation.x = snap.crownAngle;
+
+    // Exact tooth-ratio gear train propagation (front & back exhibition gears)
+    if (animatedGears.length >= 10) {
+      const zCenter = snap.secondsAngle * (16 / 34); // center wheel (34T)
+      const zG1 = -zCenter * (34 / 30); // meshes center 34T -> 30T
+      animatedGears[0].mesh.rotation.z = zCenter;
+      animatedGears[1].mesh.rotation.z = zG1;
+      animatedGears[2].mesh.rotation.z = -zG1 * (30 / 24); // meshes 30T -> 24T
+      animatedGears[3].mesh.rotation.z = -zG1 * (30 / 24); // meshes 30T -> 24T
+      const zBTop = -zCenter * (34 / 38); // meshes center 34T -> 38T
+      animatedGears[4].mesh.rotation.z = zBTop;
+      animatedGears[5].mesh.rotation.z = -zBTop * (38 / 28); // meshes 38T -> 28T
+      const zBack1 = snap.barrelAngle; // 38T rear barrel drive
+      animatedGears[6].mesh.rotation.z = zBack1;
+      animatedGears[7].mesh.rotation.z = -zBack1 * (38 / 22); // meshes 38T -> 22T
+      const zBack3 = -snap.barrelAngle * (38 / 30); // 30T rear train
+      animatedGears[8].mesh.rotation.z = zBack3;
+      animatedGears[9].mesh.rotation.z = -zBack3 * (30 / 26); // meshes 30T -> 26T
     }
 
-    if (isPlaying) {
-      const s = d.getSeconds() + d.getMilliseconds() / 1000;
-      const m = d.getMinutes() + s / 60;
-      const h = (d.getHours() % 12) + m / 60;
-      secondPivot.rotation.z = -(s / 60) * Math.PI * 2;
-      minutePivot.rotation.z = -(m / 60) * Math.PI * 2;
-      hourPivot.rotation.z = -(h / 12) * Math.PI * 2;
-
-      tourbillonPivot.rotation.z -= 0.45 * simSpeed * dt;
-      beatPhase += dt * 4.0 * Math.PI * Math.min(2.5, Math.sqrt(simSpeed));
-      balancePivot.rotation.z = Math.sin(beatPhase) * 1.45;
-      rotorPivot.rotation.z = Math.sin(now * 0.0005 * simSpeed) * 0.52;
-      animatedGears.forEach((g) => { g.mesh.rotation.z += g.speed * simSpeed * dt; });
-      // Keep the crown's orange "N" emblem upright (subtle micro-oscillation only during high-speed sim)
-      crownPivot.rotation.x = simSpeed > 1.5 ? Math.sin(now * 0.002) * 0.03 : 0;
+    // Live clock & physical telemetry readout derived strictly from hands/physics
+    if (now - lastClock > 120) {
+      lastClock = now;
+      const totalSec = (((-snap.hourAngle) / (Math.PI * 2)) * 43200) % 43200;
+      const hh = Math.floor(totalSec / 3600) % 12 || 12;
+      const mm = Math.floor((totalSec % 3600) / 60);
+      const ss = Math.floor(totalSec % 60);
+      clockEl.textContent = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+      const pr = Math.round(snap.powerReserve * 100);
+      prReadoutEl.textContent = `PR ${pr}% · ${Math.round(snap.amplitudeDeg)}° · ${snap.beatHz.toFixed(1)}Hz`;
+      prReadoutEl.style.color = pr < 12 ? '#ff6a4a' : '#FF9233';
     }
 
     explodeProgress = THREE.MathUtils.lerp(explodeProgress, explodeTarget, 1 - Math.exp(-6 * dt));

@@ -1,5 +1,7 @@
 import { Component, ErrorInfo, lazy, ReactNode, Suspense, useEffect, useRef, useState } from 'react';
 import { mountPureWatchApp } from './pureWatchApp';
+import { mountPureWatchAm03 } from './pureWatchAm03';
+import { mountPureMoldCm01 } from './pureMoldCm01';
 import { CinematicEngineAdapter } from './types/cinematic';
 import { Language } from './types/watch';
 
@@ -19,7 +21,7 @@ class WatchErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundar
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
-    console.error('[NIAPOLOR AM-01] UI error boundary caught:', error, info);
+    console.error('[NIAPOLOR] UI error boundary caught:', error, info);
   }
 
   render() {
@@ -66,22 +68,57 @@ class WatchErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundar
 export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const directorRef = useRef<CinematicEngineAdapter | null>(null);
+  const [activeModel, setActiveModel] = useState<'am01' | 'am03' | 'cm01'>('cm01');
+  const [sharedLang, setSharedLang] = useState<Language>('ar');
   const [showCinemaModal, setShowCinemaModal] = useState(false);
-  const [cinemaLang, setCinemaLang] = useState<Language>('ar');
 
   useEffect(() => {
     const el = mountRef.current;
     if (!el) return;
+    directorRef.current = null;
+    if (activeModel === 'cm01') {
+      return mountPureMoldCm01(el, {
+        initialLang: sharedLang,
+        onSwitchModel: (model, lang) => {
+          setSharedLang(lang);
+          setShowCinemaModal(false);
+          setActiveModel(model);
+        },
+      });
+    }
+    if (activeModel === 'am03') {
+      return mountPureWatchAm03(el, {
+        initialLang: sharedLang,
+        onSwitchModel: (model, lang) => {
+          setSharedLang(lang);
+          setShowCinemaModal(false);
+          setActiveModel(model);
+        },
+        onDirectorReady: (adapter) => {
+          directorRef.current = adapter;
+        },
+        onOpenCinema: (lang) => {
+          setSharedLang(lang);
+          setShowCinemaModal(true);
+        },
+      });
+    }
     return mountPureWatchApp(el, {
+      initialLang: sharedLang,
+      onSwitchModel: (model, lang) => {
+        setSharedLang(lang);
+        setShowCinemaModal(false);
+        setActiveModel(model);
+      },
       onDirectorReady: (adapter) => {
         directorRef.current = adapter;
       },
       onOpenCinema: (lang) => {
-        setCinemaLang(lang);
+        setSharedLang(lang);
         setShowCinemaModal(true);
       },
     });
-  }, []);
+  }, [activeModel]);
 
   return (
     <WatchErrorBoundary>
@@ -90,14 +127,14 @@ export default function App() {
         {showCinemaModal && (
           <Suspense
             fallback={
-              <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/60 text-sm text-[#FF9233]">
-                {cinemaLang === 'ar' ? 'جاري تحميل استوديو الفيديو...' : 'Loading Cinema Studio...'}
+              <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/60 text-sm text-[#10d06c]">
+                {sharedLang === 'ar' ? 'جاري تحميل استوديو الفيديو...' : 'Loading Cinema Studio...'}
               </div>
             }
           >
             <CinematicDirectorModal
               engine={directorRef.current}
-              lang={cinemaLang}
+              lang={sharedLang}
               onClose={() => setShowCinemaModal(false)}
             />
           </Suspense>

@@ -21,247 +21,128 @@ export interface DirectorFrameState {
 
 // Smooth cubic easing helpers
 const clamp01 = (x: number) => Math.max(0, Math.min(1, x));
-const easeInOutCubic = (x: number) => {
-  const t = clamp01(x);
-  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-};
 const easeOutCubic = (x: number) => 1 - Math.pow(1 - clamp01(x), 3);
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
-const lerp3 = (
-  a: [number, number, number],
-  b: [number, number, number],
-  t: number
-): [number, number, number] => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+
+// Smooth Catmull-Rom 1D/3D spline interpolation for ZERO hard cuts & continuous cinema velocity
+function catmull1D(keys: [number, number][], t: number): number {
+  const n = keys.length;
+  if (t <= keys[0][0]) return keys[0][1];
+  if (t >= keys[n - 1][0]) return keys[n - 1][1];
+  let i = 0;
+  while (i < n - 2 && t > keys[i + 1][0]) i++;
+  const p0 = keys[Math.max(0, i - 1)];
+  const p1 = keys[i];
+  const p2 = keys[i + 1];
+  const p3 = keys[Math.min(n - 1, i + 2)];
+  const u = clamp01((t - p1[0]) / Math.max(0.0001, p2[0] - p1[0]));
+  const u2 = u * u;
+  const u3 = u2 * u;
+  return (
+    0.5 *
+    (2 * p1[1] +
+      (-p0[1] + p2[1]) * u +
+      (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * u2 +
+      (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * u3)
+  );
+}
+
+function catmull3D(keys: [number, [number, number, number]][], t: number): [number, number, number] {
+  return [
+    catmull1D(keys.map(([k, v]) => [k, v[0]]), t),
+    catmull1D(keys.map(([k, v]) => [k, v[1]]), t),
+    catmull1D(keys.map(([k, v]) => [k, v[2]]), t),
+  ];
+}
+
+// Single unbroken continuous 56s cinematic one-take path:
+// Refined closed showcase opening -> macro helical screw unscrewing -> full SolidWorks disassembly -> live caliber -> strap-threading reassembly -> signature
+const CAM_POS_SPLINE: [number, [number, number, number]][] = [
+  [0.0,  [-1.8,  0.55,  9.2]],  // Emerge dramatically from warm darkness in low 3/4 gleam
+  [3.8,  [ 3.8,  0.75,  6.8]],  // Sweeping showcase orbit catching bezel chamfers & emerald wings
+  [7.6,  [ 6.6,  0.45,  1.2]],  // Sculptural side profile: crown, open twin lugs & closed strap
+  [11.0, [-2.4,  0.55,  6.1]],  // Hero front-diagonal dial reveal (live tourbillon & TUNISIA MADE)
+  [14.2, [ 4.5,  1.95,  5.2]],  // Macro 3/4 angle watching helical ISO screws spin CCW & unthread!
+  [19.2, [ 8.5,  2.30,  4.5]],  // Wide SolidWorks exploded assembly overview
+  [25.8, [ 5.2,  0.70,  4.8]],  // Dive softly toward floating exact-module gear train
+  [32.2, [ 1.7, -1.00,  4.2]],  // Artistic slow-motion macro on live tourbillon & balance wheel
+  [38.6, [ 7.6,  1.40, -4.6]],  // Graceful continuous arc behind watch to rear train
+  [44.2, [ 2.1,  0.55, -7.2]],  // Exhibition barrel, rotor, helical rear screws & TUNISIA MADE
+  [49.8, [-3.3,  1.00,  5.7]],  // Smooth pull forward as strap threads through buckle & screws tighten CW
+  [56.0, [ 0.0,  0.00,  7.6]],  // Dead-on symmetrical final signature hold
+];
+
+const CAM_TGT_SPLINE: [number, [number, number, number]][] = [
+  [0.0,  [ 0.0,  0.15,  0.0]],
+  [3.8,  [ 0.0,  0.02,  0.0]],
+  [7.6,  [ 0.0,  0.00, -1.2]],
+  [11.0, [ 0.0, -0.04,  0.0]],
+  [14.2, [ 0.3,  0.35,  0.6]],
+  [19.2, [ 0.0, -0.08,  0.3]],
+  [25.8, [ 0.0,  0.02,  0.6]],
+  [32.2, [ 0.0, -0.58,  0.55]],
+  [38.6, [ 0.0,  0.05, -0.6]],
+  [44.2, [ 0.0,  0.10, -1.0]],
+  [49.8, [ 0.0,  0.00,  0.0]],
+  [56.0, [ 0.0,  0.00,  0.0]],
+];
+
+const EXPLODE_SPLINE: [number, number][] = [
+  [0.0,  0.00],
+  [11.2, 0.00],  // Watch stays 100% assembled during entire showcase opening!
+  [14.4, 0.18],  // Tang pin lifts, strap unthreads, helical ISO screws spin CCW out!
+  [19.2, 1.00],  // Full SolidWorks exploded teardown
+  [40.6, 1.00],  // Hold fully open across ENTIRE mechanical heart & rear exploration
+  [48.6, 0.14],  // Smooth precision reassembly (straps dock & close)
+  [51.4, 0.00],  // 6H tail threads through buckle & keepers; helical screws tighten CW!
+  [56.0, 0.00],
+];
+
+const EXPOSURE_SPLINE: [number, number][] = [
+  [0.0,  0.14],
+  [2.8,  1.08],
+  [11.2, 1.12],
+  [19.0, 1.15],
+  [32.2, 1.16],
+  [44.2, 1.20],
+  [52.5, 1.04],
+  [56.0, 0.88],
+];
+
+const GEAR_SPEED_SPLINE: [number, number][] = [
+  [0.0,  0.80],
+  [11.0, 1.00],
+  [19.5, 0.50],  // Slow down during exploded study so meshing teeth read clearly
+  [32.2, 0.42],  // Hypnotic slow-motion escapement & balance oscillation
+  [43.0, 0.65],
+  [51.0, 1.12],
+  [56.0, 0.85],
+];
 
 /**
- * Deterministic mathematical timeline choreographer for the 56-second
- * NIAPOLOR AM-01 — Abdelkader Bahri Edition 10-scene commercial film.
+ * Continuous zero-cut C2-smooth single-take cinematographer for the 56-second
+ * NIAPOLOR AM-03 — Mechanical Disassembly & Horology Study film.
  */
 export function evaluateCinematicFrame(rawTimeSec: number): DirectorFrameState {
   const t = Math.max(0, Math.min(TOTAL_AD_DURATION_SEC, rawTimeSec));
+  const scene = getSceneAtTime(t);
+  const sceneProgress = clamp01((t - scene.startSec) / Math.max(0.001, scene.endSec - scene.startSec));
 
-  // SCENE 01 — NIAPOLOR FROM DARKNESS (0.0 – 5.0s)
-  if (t < 5.0) {
-    const p = t / 5.0;
-    const e = easeInOutCubic(p);
-    return {
-      sceneId: 'intro',
-      sceneProgress: p,
-      cameraPos: lerp3([0.0, 0.48, 9.8], [1.9, 0.85, 7.1], e),
-      // Slightly raised target frames watch comfortably beneath the NIAPOLOR title card
-      cameraTarget: [0, 0.56, 0],
-      watchRotY: lerp(-0.62, -0.14, e),
-      watchRotX: lerp(0.14, 0.04, e),
-      explode: 0,
-      exposure: lerp(0.06, 1.08, easeOutCubic(Math.min(1, p * 1.4))),
-      gearSpeed: lerp(0.35, 1.1, e),
-      balanceSpeed: 1.0,
-    };
-  }
+  // Subtle living breathing tilt on watch chassis (zero abrupt rotation snaps!)
+  const watchRotY = Math.sin((t / TOTAL_AD_DURATION_SEC) * Math.PI * 2) * 0.12;
+  const watchRotX = Math.sin((t / TOTAL_AD_DURATION_SEC) * Math.PI * 4) * 0.04;
 
-  // SCENE 02 — NEW SILHOUETTE REVEAL (5.0 – 10.0s)
-  if (t < 10.0) {
-    const p = (t - 5.0) / 5.0;
-    const e = easeInOutCubic(p);
-    return {
-      sceneId: 'silhouette',
-      sceneProgress: p,
-      cameraPos: lerp3([1.9, 0.85, 7.1], [-2.55, 0.55, 5.65], e),
-      cameraTarget: lerp3([0, 0.56, 0], [0, -0.02, 0], easeOutCubic(Math.min(1, p * 1.3))),
-      watchRotY: lerp(-0.14, 0.24, e),
-      watchRotX: lerp(0.04, 0.02, e),
-      explode: 0,
-      exposure: lerp(1.08, 1.16, Math.sin(p * Math.PI)),
-      gearSpeed: 1.15,
-      balanceSpeed: 1.05,
-    };
-  }
-
-  // SCENE 03 — 360° ARCHITECTURAL ORBIT (10.0 – 15.5s)
-  if (t < 15.5) {
-    const p = (t - 10.0) / 5.5;
-    const e = easeInOutCubic(p);
-    const orbitRot = e * Math.PI * 2;
-    return {
-      sceneId: 'orbit',
-      sceneProgress: p,
-      cameraPos: lerp3([-2.55, 0.55, 5.65], [1.4, 0.72, 5.8], e),
-      cameraTarget: [0, -0.04, 0],
-      watchRotY: lerp(0.24, 0.0, clamp01(p * 1.2)) + orbitRot,
-      watchRotX: Math.sin(p * Math.PI) * 0.14,
-      explode: 0,
-      exposure: 1.15,
-      gearSpeed: 1.25,
-      balanceSpeed: 1.1,
-    };
-  }
-
-  // SCENE 04 — MACRO CLOSE-UP ON REAL CNC ENGRAVINGS (15.5 – 22.0s)
-  // Beat A: Front dial top plaque (`NIAPOLOR`)
-  // Beat B: Front dial bottom plaque (`DESIGNED BY ABDELKADER BAHRI`)
-  // Beat C: Left case flank (`ABDELKADER BAHRI` facing -X)
-  if (t < 22.0) {
-    const p = (t - 15.5) / 6.5;
-    let camPos: [number, number, number];
-    let camTarget: [number, number, number];
-    let rotY = 0;
-
-    if (p < 0.36) {
-      const sp = easeInOutCubic(p / 0.36);
-      camPos = lerp3([1.4, 0.72, 5.8], [0.18, 1.32, 2.25], sp);
-      camTarget = lerp3([0, -0.04, 0], [0.0, 1.28, 0.22], sp);
-      rotY = lerp(0.0, -0.06, sp);
-    } else if (p < 0.68) {
-      const sp = easeInOutCubic((p - 0.36) / 0.32);
-      camPos = lerp3([0.18, 1.32, 2.25], [-0.22, -1.3, 2.15], sp);
-      camTarget = lerp3([0.0, 1.28, 0.22], [0.0, -1.28, 0.22], sp);
-      rotY = lerp(-0.06, 0.08, sp);
-    } else {
-      const sp = easeInOutCubic((p - 0.68) / 0.32);
-      camPos = lerp3([-0.22, -1.3, 2.15], [-4.55, 0.12, 1.05], sp);
-      camTarget = lerp3([0.0, -1.28, 0.22], [-2.02, 0.0, 0.0], sp);
-      rotY = lerp(0.08, -0.06, sp);
-    }
-
-    return {
-      sceneId: 'engravings',
-      sceneProgress: p,
-      cameraPos: camPos,
-      cameraTarget: camTarget,
-      watchRotY: rotY,
-      watchRotX: 0.02,
-      explode: 0,
-      exposure: 1.18,
-      gearSpeed: 0.9,
-      balanceSpeed: 1.0,
-    };
-  }
-
-  // SCENE 05 — THE MECHANICAL HEART (22.0 – 28.0s)
-  if (t < 28.0) {
-    const p = (t - 22.0) / 6.0;
-    const e = easeInOutCubic(p);
-    const pos =
-      p < 0.5
-        ? lerp3([-4.55, 0.08, 1.05], [0.42, 0.14, 2.7], easeInOutCubic(p * 2))
-        : lerp3([0.42, 0.14, 2.7], [0.34, -0.9, 2.18], easeInOutCubic((p - 0.5) * 2));
-    const target =
-      p < 0.5
-        ? lerp3([-1.92, 0.0, 0.0], [0.0, 0.02, 0.02], easeInOutCubic(p * 2))
-        : lerp3([0.0, 0.02, 0.02], [0.0, -0.82, 0.04], easeInOutCubic((p - 0.5) * 2));
-
-    return {
-      sceneId: 'heart',
-      sceneProgress: p,
-      cameraPos: pos,
-      cameraTarget: target,
-      watchRotY: Math.sin(p * Math.PI) * 0.14,
-      watchRotX: 0.02,
-      explode: 0,
-      exposure: 1.08,
-      gearSpeed: lerp(1.1, 2.5, e),
-      balanceSpeed: 1.35,
-    };
-  }
-
-  // SCENE 06 — SEQUENTIAL EXPLODED VIEW (28.0 – 34.0s)
-  if (t < 34.0) {
-    const p = (t - 28.0) / 6.0;
-    const camPull = easeInOutCubic(Math.min(1, p * 1.12));
-    const exp = easeInOutCubic(Math.max(0, Math.min(1, (p - 0.08) / 0.68)));
-    const orbitAngle = lerp(0.55, 1.24, easeInOutCubic(p));
-    const dist = lerp(2.25, 8.65, camPull);
-    return {
-      sceneId: 'exploded',
-      sceneProgress: p,
-      cameraPos: [
-        Math.sin(orbitAngle) * dist,
-        lerp(-0.4, 2.35, camPull),
-        Math.cos(orbitAngle) * dist,
-      ],
-      cameraTarget: lerp3([0, -0.6, 0], [0, -0.1, 0], camPull),
-      watchRotY: 0,
-      watchRotX: 0,
-      explode: exp,
-      exposure: 1.12,
-      gearSpeed: lerp(2.4, 0.22, easeOutCubic(Math.min(1, p * 1.6))),
-      balanceSpeed: lerp(1.3, 0.45, easeOutCubic(Math.min(1, p * 1.6))),
-    };
-  }
-
-  // SCENE 07 — INTERNAL ENGINEERING EXPLORATION (34.0 – 40.5s)
-  if (t < 40.5) {
-    const p = (t - 34.0) / 6.5;
-    const orbitAngle = lerp(1.24, 0.72, easeInOutCubic(p));
-    const dist = 8.9;
-    return {
-      sceneId: 'explanation',
-      sceneProgress: p,
-      cameraPos: [Math.sin(orbitAngle) * dist, lerp(2.35, 1.35, p), Math.cos(orbitAngle) * dist],
-      cameraTarget: [0, -0.12, 0],
-      watchRotY: 0,
-      watchRotX: 0,
-      explode: 1.0,
-      exposure: 1.1,
-      gearSpeed: 0.26,
-      balanceSpeed: 0.68,
-    };
-  }
-
-  // SCENE 08 — AUTOMATIC REASSEMBLY (40.5 – 45.5s)
-  if (t < 45.5) {
-    const p = (t - 40.5) / 5.0;
-    const e = easeInOutCubic(p);
-    const orbitAngle = lerp(0.72, 0.24, e);
-    const dist = lerp(8.9, 6.2, e);
-    return {
-      sceneId: 'reassembly',
-      sceneProgress: p,
-      cameraPos: [Math.sin(orbitAngle) * dist, lerp(1.35, 0.55, e), Math.cos(orbitAngle) * dist],
-      cameraTarget: [0, -0.12, 0],
-      watchRotY: 0,
-      watchRotX: 0,
-      explode: 1.0 - easeInOutCubic(Math.min(1, p * 1.15)),
-      exposure: 1.12,
-      gearSpeed: lerp(0.26, 1.4, easeInOutCubic(Math.max(0, (p - 0.52) / 0.48))),
-      balanceSpeed: lerp(0.68, 1.08, e),
-    };
-  }
-
-  // SCENE 09 — ENGRAVED EXHIBITION CASEBACK REVEAL (45.5 – 50.5s)
-  if (t < 50.5) {
-    const p = (t - 45.5) / 5.0;
-    const e = easeInOutCubic(p);
-    const flipAngle = lerp(0.0, Math.PI, easeInOutCubic(Math.min(1, p * 1.35)));
-    const camPos = lerp3([1.45, 0.55, 6.05], [0.0, 0.28, 4.95], e);
-    return {
-      sceneId: 'caseback',
-      sceneProgress: p,
-      cameraPos: camPos,
-      cameraTarget: [0, -0.02, 0],
-      watchRotY: flipAngle + Math.sin(Math.max(0, p - 0.45) * Math.PI * 1.8) * 0.14,
-      watchRotX: lerp(0.0, 0.04, e),
-      explode: 0,
-      exposure: 1.24,
-      gearSpeed: 1.2,
-      balanceSpeed: 1.05,
-    };
-  }
-
-  // SCENE 10 — FINAL SHOT & DESIGNER SIGNATURE (50.5 – 56.0s)
-  const p = (t - 50.5) / 5.5;
-  const e = easeInOutCubic(p);
   return {
-    sceneId: 'signature',
-    sceneProgress: p,
-    cameraPos: lerp3([0.0, 0.28, 4.95], [0.0, 0.12, 7.6], e),
-    cameraTarget: [0, -0.02, 0],
-    watchRotY: lerp(Math.PI, Math.PI * 2 + 0.18, easeInOutCubic(Math.min(1, p * 1.2))),
-    watchRotX: 0,
-    explode: 0,
-    exposure: lerp(1.22, 0.3, easeOutCubic(Math.min(1, p * 1.35))),
-    gearSpeed: 0.72,
-    balanceSpeed: 0.85,
+    sceneId: scene.id,
+    sceneProgress,
+    cameraPos: catmull3D(CAM_POS_SPLINE, t),
+    cameraTarget: catmull3D(CAM_TGT_SPLINE, t),
+    watchRotY,
+    watchRotX,
+    explode: clamp01(catmull1D(EXPLODE_SPLINE, t)),
+    exposure: Math.max(0.05, catmull1D(EXPOSURE_SPLINE, t)),
+    gearSpeed: Math.max(0.25, catmull1D(GEAR_SPEED_SPLINE, t)),
+    balanceSpeed: t >= 19.0 && t <= 41.0 ? 0.68 : 1.0,
   };
 }
 
@@ -269,6 +150,29 @@ function fadeEnvelope(p: number, fadeIn = 0.15, fadeOut = 0.18): number {
   const a = clamp01(p / fadeIn);
   const b = clamp01((1 - p) / fadeOut);
   return Math.min(a, b);
+}
+
+/**
+ * Draws centered text with explicit character tracking so letter-spacing works
+ * consistently across live Canvas2D previews and offline MP4/WebM export engines.
+ */
+function drawTrackedText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  cx: number,
+  cy: number,
+  trackingPx: number
+): void {
+  const chars = Array.from(text);
+  if (chars.length === 0) return;
+  const widths = chars.map((ch) => ctx.measureText(ch).width);
+  const totalW = widths.reduce((sum, w) => sum + w, 0) + trackingPx * (chars.length - 1);
+  let x = cx - totalW * 0.5;
+  ctx.textAlign = 'left';
+  for (let i = 0; i < chars.length; i++) {
+    ctx.fillText(chars[i], x, cy);
+    x += widths[i] + trackingPx;
+  }
 }
 
 /**
@@ -372,7 +276,7 @@ export function drawCompositedFrame(
 
     ctx.fillStyle = '#dcb87e';
     ctx.font = `500 ${Math.round(20 * scale)}px "Plus Jakarta Sans", sans-serif`;
-    ctx.fillText('AM-01  ·  A DISTINCTIVE MECHANICAL CREATION', w * 0.5, titleY + 52 * scale);
+    ctx.fillText('AM-03  ·  TUNISIA MADE  ·  MECHANICAL ANATOMY', w * 0.5, titleY + 52 * scale);
 
     // Thin animated gold rule
     const lineW = (isPortrait ? 200 : 280) * scale * easeOutCubic(state.sceneProgress * 1.4);
@@ -523,7 +427,7 @@ export function drawCompositedFrame(
       ctx.globalAlpha = alpha * 0.92;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      const label = 'EXHIBITION CASEBACK · SILVER TITANIUM GR.5';
+      const label = 'EXHIBITION CASEBACK · TUNISIA MADE · GRADE 5 TI';
       ctx.font = `500 ${Math.round(17 * scale)}px "JetBrains Mono", monospace`;
       const mW = ctx.measureText(label).width + 40 * scale;
       ctx.fillStyle = 'rgba(9, 8, 10, 0.74)';
@@ -534,11 +438,24 @@ export function drawCompositedFrame(
     }
   }
 
-  // 7. SCENE 10 — FINAL DESIGNER SIGNATURE (ABDELKADER BAHRI)
+  // 7. SCENE 07 — FINAL SIGNATURE CARD (matching user reference composition & cursive signature)
   if (state.sceneId === 'signature') {
     const p = state.sceneProgress;
-    // Deepen dark scrim cleanly behind typography
-    ctx.fillStyle = `rgba(5, 7, 11, ${lerp(0.18, 0.76, easeOutCubic(p * 1.35))})`;
+    const scrimStrength = easeOutCubic(p * 1.4);
+
+    // Subtle radial scrim keeps the straight-on assembled watch rich & visible behind the text
+    const endVig = ctx.createRadialGradient(
+      w * 0.5,
+      h * 0.5,
+      Math.min(w, h) * 0.12,
+      w * 0.5,
+      h * 0.5,
+      Math.max(w, h) * 0.68
+    );
+    endVig.addColorStop(0, `rgba(4, 6, 10, ${lerp(0.14, 0.42, scrimStrength)})`);
+    endVig.addColorStop(0.55, `rgba(4, 6, 10, ${lerp(0.22, 0.54, scrimStrength)})`);
+    endVig.addColorStop(1, `rgba(3, 4, 8, ${lerp(0.42, 0.86, scrimStrength)})`);
+    ctx.fillStyle = endVig;
     ctx.fillRect(0, 0, w, h);
 
     const alpha = easeOutCubic(Math.min(1, p * 2.1));
@@ -546,36 +463,44 @@ export function drawCompositedFrame(
     ctx.globalAlpha = alpha;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
+    ctx.shadowBlur = 18 * scale;
+    ctx.shadowOffsetY = 2 * scale;
 
-    const cy = h * 0.5;
-    ctx.fillStyle = '#f6f7fa';
-    ctx.font = `600 ${Math.round((isPortrait ? 60 : 80) * scale)}px "Cinzel", Georgia, serif`;
-    ctx.fillText('NIAPOLOR', w * 0.5, cy - 140 * scale);
+    const cy = h * 0.49;
 
-    ctx.fillStyle = '#dcb87e';
-    ctx.font = `500 ${Math.round(30 * scale)}px "JetBrains Mono", monospace`;
-    ctx.fillText('AM-01', w * 0.5, cy - 78 * scale);
+    // 1. Primary brand wordmark centered over the dial
+    ctx.fillStyle = '#f8f9fc';
+    ctx.font = `600 ${Math.round((isPortrait ? 78 : 74) * scale)}px "Cinzel", Georgia, serif`;
+    drawTrackedText(ctx, 'NIAPOLOR', w * 0.5, cy - 58 * scale, (isPortrait ? 6 : 7) * scale);
 
-    ctx.fillStyle = 'rgba(214, 222, 236, 0.9)';
-    ctx.font = `500 ${Math.round((isPortrait ? 16 : 19) * scale)}px "Plus Jakarta Sans", sans-serif`;
-    ctx.fillText('A DISTINCTIVE MECHANICAL CREATION', w * 0.5, cy - 28 * scale);
+    // 2. Model code in refined champagne gold
+    ctx.fillStyle = '#e0bc80';
+    ctx.font = `500 ${Math.round((isPortrait ? 26 : 24) * scale)}px "JetBrains Mono", monospace`;
+    drawTrackedText(ctx, 'AM-03', w * 0.5, cy + 4 * scale, 5 * scale);
 
-    // Signature gold flourish rule
-    const lw = (isPortrait ? 200 : 300) * scale * easeOutCubic(Math.min(1, p * 1.8));
-    ctx.strokeStyle = 'rgba(220, 184, 126, 0.78)';
-    ctx.lineWidth = Math.max(1, 2 * scale);
+    // 3. Delicate centered gold hairline rule
+    const lw = (isPortrait ? 190 : 210) * scale * easeOutCubic(Math.min(1, p * 1.9));
+    ctx.strokeStyle = 'rgba(220, 184, 126, 0.76)';
+    ctx.lineWidth = Math.max(1, 1.6 * scale);
+    ctx.shadowBlur = 8 * scale;
     ctx.beginPath();
-    ctx.moveTo(w * 0.5 - lw * 0.5, cy + 16 * scale);
-    ctx.lineTo(w * 0.5 + lw * 0.5, cy + 16 * scale);
+    ctx.moveTo(w * 0.5 - lw * 0.5, cy + 32 * scale);
+    ctx.lineTo(w * 0.5 + lw * 0.5, cy + 32 * scale);
     ctx.stroke();
 
-    ctx.fillStyle = 'rgba(186, 195, 210, 0.9)';
-    ctx.font = `500 ${Math.round(18 * scale)}px "Plus Jakarta Sans", sans-serif`;
-    ctx.fillText('DESIGNED BY', w * 0.5, cy + 62 * scale);
+    // 4. Handwritten cursive designer signature matching reference frame
+    ctx.shadowBlur = 16 * scale;
+    ctx.fillStyle = '#f8f9fc';
+    ctx.textAlign = 'center';
+    ctx.font = `400 ${Math.round((isPortrait ? 68 : 66) * scale)}px "Great Vibes", "Apple Chancery", "Brush Script MT", cursive`;
+    ctx.fillText('Abdelkader Bahri', w * 0.5, cy + 84 * scale);
 
-    ctx.fillStyle = '#ffffff';
-    ctx.font = `600 ${Math.round((isPortrait ? 40 : 54) * scale)}px "Cinzel", Georgia, serif`;
-    ctx.fillText('ABDELKADER BAHRI', w * 0.5, cy + 120 * scale);
+    // 5. Minimal spaced-out origin mark below signature
+    ctx.shadowBlur = 12 * scale;
+    ctx.fillStyle = 'rgba(244, 240, 232, 0.92)';
+    ctx.font = `500 ${Math.round((isPortrait ? 17 : 16) * scale)}px "Plus Jakarta Sans", sans-serif`;
+    drawTrackedText(ctx, 'TUNISIA MADE', w * 0.5, cy + 138 * scale, (isPortrait ? 4.5 : 5) * scale);
 
     ctx.restore();
   }

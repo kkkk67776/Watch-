@@ -19,11 +19,303 @@
   <body style="margin:0;width:100%;height:100vh;height:100dvh;background:#0a0a0c;color:#f1f3f6;overflow:hidden;user-select:none;">
     <div id="root" style="width:100%;height:100%;"></div>
     <script type="module">
-import * as THREE from "three";
+// src/pureWatchApp.ts
+import * as THREE2 from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
-const MM = 0.1;
-const CAMERA_PRESETS = [
+
+// src/physics/MechanicalCaliber.ts
+var MechanicalCaliber = class {
+  constructor(syncInitialTime = true) {
+    // --- Physical Constants (Calibrated to 4 Hz / 28,800 vph Swiss Chronometer) ---
+    this.targetHz = 4;
+    this.omegaN = 2 * Math.PI * 4;
+    // Natural angular frequency (~25.13 rad/s)
+    this.balanceInertia = 1;
+    // k = I * omega_n^2
+    this.balanceDamping = 0.088;
+    // Pivot friction + air drag (gives realistic ~Q=285)
+    // --- Escapement Geometry (15-tooth Swiss lever) ---
+    this.escapeTeeth = 15;
+    // 2*pi / (2*15) = pi/15 = 12 deg per beat
+    this.unlockAngle = 0.14;
+    // Balance roller jewel contacts fork horn at ~8 deg
+    this.liftAngle = 0.42;
+    // Impulse lift finishes at ~24 deg past dead center
+    this.palletMaxAngle = 0.185;
+    // ~10.6 deg pallet fork throw
+    this.minImpulseTorque = 0.19;
+    // Minimum delivered torque required to overcome friction & self-sustain
+    // --- Mainspring & Reserve ---
+    this.maxBarrelTurns = 6.5;
+    // Total usable turns inside barrel for 100% power reserve
+    // Accelerated slightly from 42h so users can visually notice reserve change when running fast
+    this.fullReserveSeconds = 1200;
+    // 20 min at 1x (or ~1.6 min at 12x)
+    // --- State ---
+    this.powerReserve = 0.84;
+    // Start wound at 84%
+    this.balanceAngle = 0.95;
+    // Slight initial winding kick
+    this.balanceOmega = 0;
+    this.palletAngle = -0.185;
+    this.escapementPhase = "LOCKED_L";
+    this.escapeSteps = 0;
+    // Discrete integer count of half-tooth advances
+    this.impulseProgress = 0;
+    // Fractional progress [0..1] inside current tooth release
+    this.beatsCount = 0;
+    this.escapeWheelBaseAngle = 0;
+    // Initial time-setting offset (mimics setting hands with crown once at t=0; never re-read from wall clock)
+    this.initSecondsAngle = 0;
+    this.initMinuteAngle = 0;
+    this.initHourAngle = 0;
+    this.barrelAngle = 0;
+    // Automatic weighted rotor (damped gravity pendulum + one-way click ratchet)
+    this.rotorAngle = 0.28;
+    this.rotorOmega = 0;
+    this.gravityAngle = 0;
+    // Updated from camera/watch tilt!
+    this.externalShakeImpulse = 0;
+    // Manual crown winding kinematics
+    this.crownAngle = 0;
+    this.crownOmega = 0;
+    this.crownWindingQueued = 0;
+    // Positive turns waiting to feed ratchet
+    // Diagnostics
+    this.peakAmpTracker = 0;
+    this.amplitudeDeg = 270;
+    this.beatTimeWindow = [];
+    this.simTime = 0;
+    this.isPaused = false;
+    // Exact going-train ratio: escape wheel (15T, 1 rev per 3.75s) -> fourth wheel / seconds (1 rev per 60s)
+    this.escapeToSecondsRatio = 16;
+    // 480 beats/min * (pi/15) = 32*pi rad/min = 16 rev/min
+    this.secondsToMinuteRatio = 60;
+    this.minuteToHourRatio = 12;
+    this.hairspringK = this.balanceInertia * this.omegaN * this.omegaN;
+    if (syncInitialTime) {
+      const now = /* @__PURE__ */ new Date();
+      const s = now.getSeconds() + now.getMilliseconds() / 1e3;
+      const m = now.getMinutes() + s / 60;
+      const h = now.getHours() % 12 + m / 60;
+      this.initSecondsAngle = -(s / 60) * Math.PI * 2;
+      this.initMinuteAngle = -(m / 60) * Math.PI * 2;
+      this.initHourAngle = -(h / 12) * Math.PI * 2;
+    }
+    this.balanceAngle = 0;
+    this.balanceOmega = this.omegaN * 4.2;
+    this.halfToothRad = Math.PI / this.escapeTeeth;
+  }
+  /** Set whether simulation clock advances (when paused, physical physics freezes in place). */
+  setPaused(paused) {
+    this.isPaused = paused;
+  }
+  /** Update effective gravity direction (radians) from watch tilt in world space. */
+  setGravityTilt(angleRad) {
+    this.gravityAngle = angleRad;
+  }
+  /** Manually turn the winding crown to add energy to the mainspring barrel via ratchet click. */
+  windCrown(turns = 1) {
+    const safeTurns = Math.max(0.1, Math.min(3, turns));
+    this.crownWindingQueued += safeTurns;
+    this.crownOmega += safeTurns * 14;
+    this.powerReserve = Math.min(1, this.powerReserve + safeTurns * 0.14);
+    if (this.getBarrelTorque() > this.minImpulseTorque && Math.abs(this.balanceAngle) < 0.25 && Math.abs(this.balanceOmega) < 3) {
+      this.balanceOmega = this.omegaN * 1.45;
+    }
+  }
+  /** Apply an angular wrist-shake impulse to the weighted automatic rotor. */
+  shakeRotor(strength = 1) {
+    const dir = Math.random() > 0.35 ? 1 : -1;
+    this.externalShakeImpulse += dir * 16.5 * strength;
+    this.rotorOmega += dir * 9.5 * strength;
+  }
+  /** Drain mainspring down to ~3% so user can watch true physical amplitude decay & escapement stop. */
+  drainReserve() {
+    this.powerReserve = 0.03;
+  }
+  /** Reset state cleanly (used by Cinematic Director determinism). */
+  reset() {
+    this.powerReserve = 0.86;
+    this.balanceAngle = 0;
+    this.balanceOmega = this.omegaN * 4.2;
+    this.palletAngle = -this.palletMaxAngle;
+    this.escapementPhase = "LOCKED_L";
+    this.escapeSteps = 0;
+    this.impulseProgress = 0;
+    this.beatsCount = 0;
+    this.escapeWheelBaseAngle = 0;
+    this.barrelAngle = 0;
+    this.rotorAngle = 0.28;
+    this.rotorOmega = 0;
+    this.crownAngle = 0;
+    this.crownOmega = 0;
+    this.crownWindingQueued = 0;
+    this.peakAmpTracker = 0;
+    this.amplitudeDeg = 270;
+    this.beatTimeWindow = [];
+    this.simTime = 0;
+  }
+  /**
+   * Realistic Nivaflex S-curve mainspring torque model:
+   *  - High plateau between 20%–90% reserve (isochronous chronometer zone)
+   *  - Steep drop-off approaching 0% reserve -> natural amplitude decay & halt
+   */
+  getBarrelTorque() {
+    const w = this.powerReserve;
+    if (w <= 2e-3) return 0;
+    const knee = 1 - Math.exp(-5.5 * w);
+    const tail = 0.25 + 0.75 * w;
+    return 1 * knee * tail;
+  }
+  /**
+   * Advance the entire coupled physical watch system by dt seconds (scaled by speed multiplier).
+   * Uses high-precision sub-stepping so hairspring energy conservation and pallet lock/unlock remain crisp.
+   */
+  step(dt, speedMultiplier = 1) {
+    if (this.isPaused || dt <= 0) {
+      return this.getSnapshot();
+    }
+    const totalDt = Math.min(0.05, dt) * Math.max(0.05, Math.min(16, speedMultiplier));
+    const subSteps = Math.max(12, Math.ceil(totalDt * 480));
+    const h = totalDt / subSteps;
+    for (let i = 0; i < subSteps; i++) {
+      this.simTime += h;
+      this.stepSub(h);
+    }
+    const cutoff = this.simTime - 1.5;
+    while (this.beatTimeWindow.length > 0 && this.beatTimeWindow[0] < cutoff) {
+      this.beatTimeWindow.shift();
+    }
+    const beatHz = this.beatTimeWindow.length >= 2 ? (this.beatTimeWindow.length - 1) / (2 * Math.max(0.05, this.beatTimeWindow[this.beatTimeWindow.length - 1] - this.beatTimeWindow[0])) : 0;
+    return this.getSnapshot(beatHz);
+  }
+  stepSub(h) {
+    if (Math.abs(this.crownOmega) > 1e-3 || this.crownWindingQueued > 0) {
+      this.crownAngle += this.crownOmega * h;
+      this.crownOmega *= Math.exp(-5.5 * h);
+      if (this.crownWindingQueued > 0) {
+        const fed = Math.min(this.crownWindingQueued, h * 3.2);
+        this.crownWindingQueued -= fed;
+        this.barrelAngle += fed * Math.PI * 2;
+      }
+    }
+    const rotorInertia = 1;
+    const gTorque = -19.5 * Math.sin(this.rotorAngle - this.gravityAngle);
+    const rotorFriction = -1.65 * this.rotorOmega;
+    const ext = this.externalShakeImpulse;
+    this.externalShakeImpulse *= Math.exp(-18 * h);
+    const rotorAlpha = (gTorque + rotorFriction + ext) / rotorInertia;
+    const prevRotorAngle = this.rotorAngle;
+    this.rotorOmega += rotorAlpha * h;
+    this.rotorAngle += this.rotorOmega * h;
+    const dRotor = Math.abs(this.rotorAngle - prevRotorAngle);
+    if (dRotor > 5e-4 && this.powerReserve < 1) {
+      this.powerReserve = Math.min(1, this.powerReserve + dRotor * 38e-4);
+      if (this.getBarrelTorque() > this.minImpulseTorque && Math.abs(this.balanceAngle) < 0.2 && Math.abs(this.balanceOmega) < 2.2) {
+        this.balanceOmega = this.omegaN * 1.1;
+      }
+    }
+    const torque = this.getBarrelTorque();
+    const canDrive = torque >= this.minImpulseTorque;
+    let impulseTorque = 0;
+    if (this.escapementPhase === "LOCKED_L") {
+      this.palletAngle = -this.palletMaxAngle;
+      this.impulseProgress = 0;
+      if (this.balanceAngle > -this.unlockAngle && this.balanceOmega > 0 && canDrive) {
+        this.escapementPhase = "IMPULSE_R";
+      }
+    } else if (this.escapementPhase === "IMPULSE_R") {
+      const prog = THREE.MathUtils.clamp((this.balanceAngle + this.unlockAngle) / (this.liftAngle + this.unlockAngle), 0, 1);
+      this.impulseProgress = prog;
+      this.palletAngle = THREE.MathUtils.lerp(-this.palletMaxAngle, this.palletMaxAngle, prog);
+      impulseTorque = 112 * (torque / 0.85);
+      if (this.balanceAngle >= this.liftAngle || this.balanceOmega <= 0) {
+        this.escapementPhase = "LOCKED_R";
+        this.palletAngle = this.palletMaxAngle;
+        this.escapeSteps += 1;
+        this.beatsCount += 1;
+        this.impulseProgress = 0;
+        this.escapeWheelBaseAngle = -this.escapeSteps * this.halfToothRad;
+        this.barrelAngle -= this.halfToothRad / (this.escapeToSecondsRatio * this.secondsToMinuteRatio * 4.5);
+        this.powerReserve = Math.max(0, this.powerReserve - 1 / (this.fullReserveSeconds * 8));
+        this.beatTimeWindow.push(this.simTime);
+      }
+    } else if (this.escapementPhase === "LOCKED_R") {
+      this.palletAngle = this.palletMaxAngle;
+      this.impulseProgress = 0;
+      if (this.balanceAngle < this.unlockAngle && this.balanceOmega < 0 && canDrive) {
+        this.escapementPhase = "IMPULSE_L";
+      }
+    } else if (this.escapementPhase === "IMPULSE_L") {
+      const prog = THREE.MathUtils.clamp((this.unlockAngle - this.balanceAngle) / (this.liftAngle + this.unlockAngle), 0, 1);
+      this.impulseProgress = prog;
+      this.palletAngle = THREE.MathUtils.lerp(this.palletMaxAngle, -this.palletMaxAngle, prog);
+      impulseTorque = -112 * (torque / 0.85);
+      if (this.balanceAngle <= -this.liftAngle || this.balanceOmega >= 0) {
+        this.escapementPhase = "LOCKED_L";
+        this.palletAngle = -this.palletMaxAngle;
+        this.escapeSteps += 1;
+        this.beatsCount += 1;
+        this.impulseProgress = 0;
+        this.escapeWheelBaseAngle = -this.escapeSteps * this.halfToothRad;
+        this.barrelAngle -= this.halfToothRad / (this.escapeToSecondsRatio * this.secondsToMinuteRatio * 4.5);
+        this.powerReserve = Math.max(0, this.powerReserve - 1 / (this.fullReserveSeconds * 8));
+        this.beatTimeWindow.push(this.simTime);
+      }
+    }
+    const springTorque = -this.hairspringK * this.balanceAngle;
+    const dampTorque = -this.balanceDamping * this.balanceOmega;
+    const nonlinearOverbank = Math.abs(this.balanceAngle) > 5.15 ? -Math.sign(this.balanceAngle) * 180 * (Math.abs(this.balanceAngle) - 5.15) : 0;
+    const alphaB = (springTorque + dampTorque + impulseTorque + nonlinearOverbank) / this.balanceInertia;
+    this.balanceOmega += alphaB * h;
+    this.balanceAngle += this.balanceOmega * h;
+    const absDeg = Math.abs(this.balanceAngle) * (180 / Math.PI);
+    if (absDeg > this.peakAmpTracker) {
+      this.peakAmpTracker = absDeg;
+    } else {
+      this.peakAmpTracker *= Math.exp(-0.55 * h);
+    }
+    this.amplitudeDeg = THREE.MathUtils.lerp(this.amplitudeDeg, this.peakAmpTracker, 1 - Math.exp(-6 * h));
+  }
+  getSnapshot(beatHz) {
+    const escapeWheelAngle = this.escapeWheelBaseAngle - this.impulseProgress * this.halfToothRad;
+    const secondsDelta = escapeWheelAngle / this.escapeToSecondsRatio;
+    const minuteDelta = secondsDelta / this.secondsToMinuteRatio;
+    const hourDelta = minuteDelta / this.minuteToHourRatio;
+    const computedHz = beatHz !== void 0 ? beatHz : this.amplitudeDeg > 35 && this.getBarrelTorque() >= this.minImpulseTorque ? this.targetHz : 0;
+    return {
+      powerReserve: this.powerReserve,
+      barrelTorque: this.getBarrelTorque(),
+      balanceAngle: this.balanceAngle,
+      balanceOmega: this.balanceOmega,
+      amplitudeDeg: this.amplitudeDeg,
+      palletAngle: this.palletAngle,
+      escapementPhase: this.escapementPhase,
+      escapeWheelAngle,
+      secondsAngle: this.initSecondsAngle + secondsDelta,
+      minuteAngle: this.initMinuteAngle + minuteDelta,
+      hourAngle: this.initHourAngle + hourDelta,
+      barrelAngle: this.barrelAngle,
+      rotorAngle: this.rotorAngle,
+      crownAngle: this.crownAngle,
+      beatHz: computedHz,
+      beatsCount: this.beatsCount,
+      isRunning: computedHz > 0.2 || this.amplitudeDeg > 30
+    };
+  }
+};
+var THREE = {
+  MathUtils: {
+    clamp: (v, min, max) => Math.max(min, Math.min(max, v)),
+    lerp: (a, b, t) => a + (b - a) * t
+  }
+};
+
+// src/pureWatchApp.ts
+var MM = 0.1;
+var CAMERA_PRESETS = [
   { id: "hero", pos: [0, 0.3, 18.6], target: [0, -0.25, 0], label: { ar: "\u0631\u0626\u064A\u0633\u064A", en: "Hero" } },
   { id: "dial", pos: [0, 0, 10.2], target: [0, 0, 0.25], label: { ar: "\u0627\u0644\u0648\u0627\u062C\u0647\u0629", en: "Front Dial" } },
   { id: "side", pos: [-11.4, 1.55, 3.8], target: [0, 0.05, 0], label: { ar: "\u0627\u0644\u062C\u0627\u0646\u0628", en: "Side Profile" } },
@@ -31,7 +323,7 @@ const CAMERA_PRESETS = [
   { id: "strap", pos: [5.2, -1.6, -10.8], target: [0, -4.9, -1.65], label: { ar: "\u0627\u0644\u0633\u0648\u0627\u0631 \u0648\u0627\u0644\u0645\u0634\u0628\u0643", en: "Strap & Clasp" } },
   { id: "exploded", pos: [13.2, 4, 13.8], target: [0, 0, 0.7], label: { ar: "\u062A\u0641\u0643\u064A\u0643", en: "Exploded" } }
 ];
-const UI_COPY = {
+var UI_COPY = {
   ar: {
     subtitle: "\u062A\u0635\u0645\u064A\u0645 \u0639\u0628\u062F \u0627\u0644\u0642\u0627\u062F\u0631 \u0628\u062D\u0631\u064A \u2022 \u062A\u0648\u0631\u0628\u064A\u0648\u0646 \u0637\u0627\u0626\u0631",
     explode: "\u062A\u0641\u0643\u064A\u0643",
@@ -61,7 +353,7 @@ const UI_COPY = {
     cinema: "Cinema Ad"
   }
 };
-const OCT_SCREW_DEGS = [22.5, 67.5, 112.5, 157.5, 202.5, 247.5, 292.5, 337.5];
+var OCT_SCREW_DEGS = [22.5, 67.5, 112.5, 157.5, 202.5, 247.5, 292.5, 337.5];
 function makeCanvas(w, h) {
   const c = document.createElement("canvas");
   c.width = w;
@@ -69,10 +361,10 @@ function makeCanvas(w, h) {
   return [c, c.getContext("2d")];
 }
 function finalizeTex(canvas, isColor, aniso, rx = 1, ry = 1) {
-  const t = new THREE.CanvasTexture(canvas);
-  t.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-  t.wrapS = rx > 1 ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
-  t.wrapT = ry > 1 ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+  const t = new THREE2.CanvasTexture(canvas);
+  t.colorSpace = isColor ? THREE2.SRGBColorSpace : THREE2.NoColorSpace;
+  t.wrapS = rx > 1 ? THREE2.RepeatWrapping : THREE2.ClampToEdgeWrapping;
+  t.wrapT = ry > 1 ? THREE2.RepeatWrapping : THREE2.ClampToEdgeWrapping;
   t.repeat.set(rx, ry);
   t.anisotropy = Math.min(aniso || 4, 16);
   t.needsUpdate = true;
@@ -236,7 +528,7 @@ function createTextures(aniso) {
     rhCtx.fillRect(x - w * 0.5, y0, w, 114 - y0);
   }
   const rehautMap = reg(finalizeTex(rhC, true, aniso, 1, 1));
-  rehautMap.wrapS = THREE.RepeatWrapping;
+  rehautMap.wrapS = THREE2.RepeatWrapping;
   const [dtC, dtCtx] = makeCanvas(1024, 220);
   dtCtx.fillStyle = "#a4a6aa";
   dtCtx.fillRect(0, 0, 1024, 220);
@@ -263,10 +555,13 @@ function createTextures(aniso) {
   dbCtx.fillStyle = "#16181c";
   dbCtx.textAlign = "center";
   dbCtx.textBaseline = "middle";
-  dbCtx.font = '700 52px "Plus Jakarta Sans", sans-serif';
-  dbCtx.fillText("DESIGNED BY", 512, 82);
-  dbCtx.font = '800 72px "Plus Jakarta Sans", sans-serif';
-  dbCtx.fillText("ABDELKADER BAHRI", 512, 178);
+  dbCtx.font = '700 44px "Plus Jakarta Sans", sans-serif';
+  dbCtx.fillText("DESIGNED BY", 512, 62);
+  dbCtx.font = '800 66px "Plus Jakarta Sans", sans-serif';
+  dbCtx.fillText("ABDELKADER BAHRI", 512, 138);
+  dbCtx.fillStyle = "#252930";
+  dbCtx.font = '700 32px "JetBrains Mono", monospace';
+  dbCtx.fillText("TUNISIA MADE", 512, 206);
   const dialBottomMap = reg(finalizeTex(dbC, true, aniso));
   const [sfC, sfCtx] = makeCanvas(1024, 256);
   sfCtx.fillStyle = "#9fa1a5";
@@ -303,7 +598,7 @@ function createTextures(aniso) {
   cbCtx.font = '700 44px "Plus Jakarta Sans", sans-serif';
   drawArcText(
     cbCtx,
-    "SWISS TOURBILLON MOVEMENT \u2022 TITANIUM GRADE 5 \u2022 SAPPHIRE CRYSTAL \u2022 50 METERS \u2022 EDITION 01/01",
+    "TUNISIA MADE \u2022 TOURBILLON MOVEMENT \u2022 TITANIUM GRADE 5 \u2022 SAPPHIRE CRYSTAL \u2022 50M \u2022 EDITION 01/01",
     512,
     512,
     420,
@@ -404,7 +699,7 @@ function makeOctagonShape(outerRmm, cornerStretch = 1.04) {
     [-r, -c],
     [-r, c]
   ];
-  const s = new THREE.Shape();
+  const s = new THREE2.Shape();
   pts.forEach(([x, y], i) => i === 0 ? s.moveTo(x, y) : s.lineTo(x, y));
   s.closePath();
   return s;
@@ -432,10 +727,10 @@ function makeCaseBodyShape(includeWindows = true) {
     [-22.4, 13],
     [-16.2, 24.4]
   ];
-  const s = new THREE.Shape();
+  const s = new THREE2.Shape();
   pts.forEach(([x, y], i) => i === 0 ? s.moveTo(x * MM, y * MM) : s.lineTo(x * MM, y * MM));
   s.closePath();
-  const bore = new THREE.Path();
+  const bore = new THREE2.Path();
   bore.absarc(0, 0, 16.2 * MM, 0, Math.PI * 2, true);
   s.holes.push(bore);
   if (includeWindows) {
@@ -453,7 +748,7 @@ function makeCaseBodyShape(includeWindows = true) {
       [-1, -1],
       [1, -1]
     ].forEach(([sx, sy]) => {
-      const p = new THREE.Path();
+      const p = new THREE2.Path();
       const ordered = sx * sy < 0 ? [...winQ1].reverse() : winQ1;
       ordered.forEach(
         ([x, y], i) => i === 0 ? p.moveTo(sx * x * MM, sy * y * MM) : p.lineTo(sx * x * MM, sy * y * MM)
@@ -470,7 +765,7 @@ function makeGearGeometry(teeth, modMm, thickMm, spokes = 5) {
   const outerR = pitchR + m * 0.9;
   const rootR = Math.max(0.02, pitchR - m * 1.1);
   const step = Math.PI * 2 / teeth;
-  const shape = new THREE.Shape();
+  const shape = new THREE2.Shape();
   for (let i = 0; i < teeth; i++) {
     const a = i * step;
     const pts = [
@@ -483,7 +778,7 @@ function makeGearGeometry(teeth, modMm, thickMm, spokes = 5) {
     pts.forEach(([x, y], k) => i === 0 && k === 0 ? shape.moveTo(x, y) : shape.lineTo(x, y));
   }
   shape.closePath();
-  const bore = new THREE.Path();
+  const bore = new THREE2.Path();
   bore.absarc(0, 0, Math.max(0.03, pitchR * 0.16), 0, Math.PI * 2, true);
   shape.holes.push(bore);
   const hubR = pitchR * 0.32;
@@ -494,7 +789,7 @@ function makeGearGeometry(teeth, modMm, thickMm, spokes = 5) {
       const a0 = s * sec + 0.16;
       const a1 = (s + 1) * sec - 0.16;
       if (a1 <= a0 + 0.08) continue;
-      const h = new THREE.Path();
+      const h = new THREE2.Path();
       h.moveTo(Math.cos(a0 + 0.05) * hubR, Math.sin(a0 + 0.05) * hubR);
       for (let k = 0; k <= 8; k++) {
         const a = a0 + (a1 - a0) * (k / 8);
@@ -509,7 +804,7 @@ function makeGearGeometry(teeth, modMm, thickMm, spokes = 5) {
     }
   }
   const depth = Math.max(0.01, thickMm * MM - 6e-3);
-  const g = new THREE.ExtrudeGeometry(shape, {
+  const g = new THREE2.ExtrudeGeometry(shape, {
     depth,
     bevelEnabled: true,
     bevelThickness: 4e-3,
@@ -522,7 +817,7 @@ function makeGearGeometry(teeth, modMm, thickMm, spokes = 5) {
 }
 function makeHexScrewGeom(headDiamMm, thickMm) {
   const outerR = headDiamMm * 0.5 * MM;
-  const shape = new THREE.Shape();
+  const shape = new THREE2.Shape();
   for (let i = 0; i < 6; i++) {
     const a = i / 6 * Math.PI * 2 + Math.PI / 6;
     const x = Math.cos(a) * outerR;
@@ -531,7 +826,7 @@ function makeHexScrewGeom(headDiamMm, thickMm) {
     else shape.lineTo(x, y);
   }
   shape.closePath();
-  const hex = new THREE.Path();
+  const hex = new THREE2.Path();
   for (let i = 5; i >= 0; i--) {
     const a = i / 6 * Math.PI * 2 + Math.PI / 6;
     const x = Math.cos(a) * outerR * 0.56;
@@ -542,7 +837,7 @@ function makeHexScrewGeom(headDiamMm, thickMm) {
   hex.closePath();
   shape.holes.push(hex);
   const depth = Math.max(0.01, thickMm * MM - 6e-3);
-  const g = new THREE.ExtrudeGeometry(shape, {
+  const g = new THREE2.ExtrudeGeometry(shape, {
     depth,
     bevelEnabled: true,
     bevelThickness: 4e-3,
@@ -554,7 +849,7 @@ function makeHexScrewGeom(headDiamMm, thickMm) {
   return g;
 }
 function makeNiapolorNGeometry(widthMm, heightMm, depthMm) {
-  const leftLeg = new THREE.Shape();
+  const leftLeg = new THREE2.Shape();
   leftLeg.moveTo(-0.9, -0.52);
   leftLeg.bezierCurveTo(-0.74, -0.34, -0.58, -0.1, -0.44, 0.14);
   leftLeg.bezierCurveTo(-0.34, 0.31, -0.26, 0.42, -0.19, 0.42);
@@ -565,7 +860,7 @@ function makeNiapolorNGeometry(widthMm, heightMm, depthMm) {
   leftLeg.bezierCurveTo(-0.34, 0.02, -0.46, -0.24, -0.6, -0.4);
   leftLeg.quadraticCurveTo(-0.72, -0.5, -0.9, -0.52);
   leftLeg.closePath();
-  const rightArrow = new THREE.Shape();
+  const rightArrow = new THREE2.Shape();
   rightArrow.moveTo(-0.14, -0.19);
   rightArrow.bezierCurveTo(-0.04, -0.22, 0.04, -0.22, 0.12, -0.16);
   rightArrow.bezierCurveTo(0.24, 0.02, 0.38, 0.24, 0.56, 0.38);
@@ -576,53 +871,53 @@ function makeNiapolorNGeometry(widthMm, heightMm, depthMm) {
   rightArrow.bezierCurveTo(0.46, 0.09, 0.28, -0.18, 0.14, -0.32);
   rightArrow.bezierCurveTo(0.01, -0.41, -0.08, -0.33, -0.14, -0.19);
   rightArrow.closePath();
-  const upperArc = new THREE.Shape();
+  const upperArc = new THREE2.Shape();
   upperArc.moveTo(-0.54, 0.02);
   upperArc.bezierCurveTo(-0.5, 0.34, -0.26, 0.55, 0.02, 0.53);
   upperArc.quadraticCurveTo(0.18, 0.51, 0.29, 0.41);
   upperArc.quadraticCurveTo(0.14, 0.47, 0, 0.46);
   upperArc.bezierCurveTo(-0.22, 0.44, -0.41, 0.28, -0.54, 0.02);
   upperArc.closePath();
-  const upperInner = new THREE.Shape();
+  const upperInner = new THREE2.Shape();
   upperInner.moveTo(-0.46, 0.16);
   upperInner.bezierCurveTo(-0.36, 0.35, -0.18, 0.45, 0.02, 0.44);
   upperInner.quadraticCurveTo(0.12, 0.43, 0.21, 0.37);
   upperInner.quadraticCurveTo(0.08, 0.4, -0.02, 0.39);
   upperInner.bezierCurveTo(-0.18, 0.38, -0.34, 0.3, -0.46, 0.16);
   upperInner.closePath();
-  const lowerArc = new THREE.Shape();
+  const lowerArc = new THREE2.Shape();
   lowerArc.moveTo(-0.4, -0.31);
   lowerArc.bezierCurveTo(-0.24, -0.5, 0.02, -0.56, 0.24, -0.44);
   lowerArc.quadraticCurveTo(0.36, -0.37, 0.46, -0.23);
   lowerArc.quadraticCurveTo(0.33, -0.32, 0.2, -0.38);
   lowerArc.bezierCurveTo(0.02, -0.46, -0.18, -0.44, -0.4, -0.31);
   lowerArc.closePath();
-  const lowerInner = new THREE.Shape();
+  const lowerInner = new THREE2.Shape();
   lowerInner.moveTo(-0.28, -0.37);
   lowerInner.bezierCurveTo(-0.14, -0.46, 0.04, -0.46, 0.18, -0.39);
   lowerInner.quadraticCurveTo(0.02, -0.42, -0.1, -0.41);
   lowerInner.quadraticCurveTo(-0.2, -0.4, -0.28, -0.37);
   lowerInner.closePath();
-  const upperBlade = new THREE.Shape();
+  const upperBlade = new THREE2.Shape();
   upperBlade.moveTo(0.18, 0.06);
   upperBlade.bezierCurveTo(0.28, 0.24, 0.42, 0.39, 0.56, 0.47);
   upperBlade.quadraticCurveTo(0.45, 0.35, 0.34, 0.2);
   upperBlade.quadraticCurveTo(0.25, 0.1, 0.18, 0.06);
   upperBlade.closePath();
-  const lowerBlade = new THREE.Shape();
+  const lowerBlade = new THREE2.Shape();
   lowerBlade.moveTo(0.22, -0.4);
   lowerBlade.bezierCurveTo(0.36, -0.26, 0.5, -0.02, 0.66, 0.22);
   lowerBlade.quadraticCurveTo(0.56, 0, 0.42, -0.22);
   lowerBlade.quadraticCurveTo(0.32, -0.34, 0.22, -0.4);
   lowerBlade.closePath();
-  const innerReturn = new THREE.Shape();
+  const innerReturn = new THREE2.Shape();
   innerReturn.moveTo(-0.44, -0.27);
   innerReturn.lineTo(-0.34, -0.06);
   innerReturn.lineTo(-0.29, -0.1);
   innerReturn.lineTo(-0.38, -0.29);
   innerReturn.closePath();
   const depth = depthMm * MM;
-  const g = new THREE.ExtrudeGeometry(
+  const g = new THREE2.ExtrudeGeometry(
     [leftLeg, rightArrow, upperArc, upperInner, lowerArc, lowerInner, upperBlade, lowerBlade, innerReturn],
     {
       depth,
@@ -667,9 +962,9 @@ function makeCurvedArcPlaque(innerRmm, outerRmm, centerAngle, spanRad, invertBot
     if (invertBottom) idx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3);
     else idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
   }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
-  g.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+  const g = new THREE2.BufferGeometry();
+  g.setAttribute("position", new THREE2.Float32BufferAttribute(pos, 3));
+  g.setAttribute("uv", new THREE2.Float32BufferAttribute(uv, 2));
   g.setIndex(idx);
   g.computeVertexNormals();
   return g;
@@ -679,7 +974,7 @@ function makeHandGeom(lengthMm, tailMm, baseWmm, tipWmm, thickMm, openWindow = t
   const tail = tailMm * MM;
   const bw = baseWmm * MM;
   const tw = tipWmm * MM;
-  const shape = new THREE.Shape();
+  const shape = new THREE2.Shape();
   shape.moveTo(-bw * 0.36, -tail);
   shape.lineTo(bw * 0.36, -tail);
   shape.lineTo(bw * 0.58, 0);
@@ -689,7 +984,7 @@ function makeHandGeom(lengthMm, tailMm, baseWmm, tipWmm, thickMm, openWindow = t
   shape.lineTo(-bw * 0.58, 0);
   shape.closePath();
   if (openWindow) {
-    const h = new THREE.Path();
+    const h = new THREE2.Path();
     h.moveTo(-bw * 0.25, L * 0.16);
     h.lineTo(bw * 0.25, L * 0.16);
     h.lineTo(tw * 0.44, L * 0.8);
@@ -698,7 +993,7 @@ function makeHandGeom(lengthMm, tailMm, baseWmm, tipWmm, thickMm, openWindow = t
     shape.holes.push(h);
   }
   const d = thickMm * MM;
-  const g = new THREE.ExtrudeGeometry(shape, {
+  const g = new THREE2.ExtrudeGeometry(shape, {
     depth: d,
     bevelEnabled: true,
     bevelThickness: d * 0.35,
@@ -730,9 +1025,9 @@ function makeConicalRehautGeom(rInMm, rOutMm, zInMm, zOutMm, segs = 96) {
     const a = i * 2;
     idx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3);
   }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
-  g.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+  const g = new THREE2.BufferGeometry();
+  g.setAttribute("position", new THREE2.Float32BufferAttribute(pos, 3));
+  g.setAttribute("uv", new THREE2.Float32BufferAttribute(uv, 2));
   g.setIndex(idx);
   g.computeVertexNormals();
   return g;
@@ -741,14 +1036,14 @@ function makeHandLumeGeom(lengthMm, baseWmm, tipWmm, thickMm) {
   const L = lengthMm * MM;
   const bw = baseWmm * MM;
   const tw = tipWmm * MM;
-  const shape = new THREE.Shape();
+  const shape = new THREE2.Shape();
   shape.moveTo(-bw * 0.24, L * 0.17);
   shape.lineTo(bw * 0.24, L * 0.17);
   shape.lineTo(tw * 0.42, L * 0.79);
   shape.lineTo(-tw * 0.42, L * 0.79);
   shape.closePath();
   const d = thickMm * MM;
-  const g = new THREE.ExtrudeGeometry(shape, {
+  const g = new THREE2.ExtrudeGeometry(shape, {
     depth: d,
     bevelEnabled: false
   });
@@ -756,8 +1051,8 @@ function makeHandLumeGeom(lengthMm, baseWmm, tipWmm, thickMm) {
   g.computeVertexNormals();
   return g;
 }
-const STRAP_R = 32 * MM;
-const STRAP_START_Y = 24.2 * MM;
+var STRAP_R = 32 * MM;
+var STRAP_START_Y = 24.2 * MM;
 function evalStrapFrame(sign, t, lengthMm) {
   const arcSpan = lengthMm * MM / STRAP_R;
   const a = t * arcSpan;
@@ -854,9 +1149,9 @@ function makeStrapHalfGeom(sign, lengthMm) {
   };
   addCap(0, sign === 1);
   addCap(1, sign === -1);
-  const g = new THREE.BufferGeometry();
-  g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
-  g.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+  const g = new THREE2.BufferGeometry();
+  g.setAttribute("position", new THREE2.Float32BufferAttribute(pos, 3));
+  g.setAttribute("uv", new THREE2.Float32BufferAttribute(uv, 2));
   g.setIndex(idx);
   g.computeVertexNormals();
   return g;
@@ -897,9 +1192,9 @@ function makeStrapWeavePanelGeom(sign, lengthMm, t0, t1, halfFracMin, halfFracMa
     }
     if (halfFracMin === 0 && side === 1) break;
   }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
-  g.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+  const g = new THREE2.BufferGeometry();
+  g.setAttribute("position", new THREE2.Float32BufferAttribute(pos, 3));
+  g.setAttribute("uv", new THREE2.Float32BufferAttribute(uv, 2));
   g.setIndex(idx);
   g.computeVertexNormals();
   return g;
@@ -983,7 +1278,7 @@ function mountPureWatchAppCore(container, options) {
   let created = null;
   for (const opts of rendererAttempts) {
     try {
-      created = new THREE.WebGLRenderer(opts);
+      created = new THREE2.WebGLRenderer(opts);
       break;
     } catch (e) {
       lastGlErr = e;
@@ -994,11 +1289,11 @@ function mountPureWatchAppCore(container, options) {
   }
   renderer = created;
   const isCompactMobile = typeof window !== "undefined" && Math.min(window.innerWidth, window.innerHeight) < 600;
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMapping = THREE2.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 0.9;
-  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.outputColorSpace = THREE2.SRGBColorSpace;
   renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type = THREE2.PCFSoftShadowMap;
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isCompactMobile ? 1.75 : 2));
   renderer.setSize(viewport.clientWidth || window.innerWidth, viewport.clientHeight || window.innerHeight);
   renderer.domElement.style.display = "block";
@@ -1016,11 +1311,11 @@ function mountPureWatchAppCore(container, options) {
   renderer.domElement.addEventListener("webglcontextlost", onContextLost, false);
   renderer.domElement.addEventListener("webglcontextrestored", onContextRestored, false);
   const tex = createTextures(renderer.capabilities.getMaxAnisotropy());
-  const scene = new THREE.Scene();
+  const scene = new THREE2.Scene();
   scene.background = tex.backdrop;
   let envRT = null;
   try {
-    const pmrem = new THREE.PMREMGenerator(renderer);
+    const pmrem = new THREE2.PMREMGenerator(renderer);
     envRT = pmrem.fromScene(new RoomEnvironment(), 0.03);
     scene.environment = envRT.texture;
     scene.environmentIntensity = 0.88;
@@ -1029,7 +1324,7 @@ function mountPureWatchAppCore(container, options) {
     console.warn("[NIAPOLOR AM-01] PMREM environment fallback:", e);
   }
   const aspect = (viewport.clientWidth || window.innerWidth) / Math.max(1, viewport.clientHeight || window.innerHeight);
-  const camera = new THREE.PerspectiveCamera(34, aspect, 0.1, 200);
+  const camera = new THREE2.PerspectiveCamera(34, aspect, 0.1, 200);
   const initDist = aspect < 0.85 ? 18.6 * (0.9 / Math.max(0.48, aspect)) : 18.6;
   camera.position.set(0, 0.3, Math.min(30, initDist));
   const controls = new OrbitControls(camera, renderer.domElement);
@@ -1039,7 +1334,7 @@ function mountPureWatchAppCore(container, options) {
   controls.maxDistance = 36;
   controls.target.set(0, -0.25, 0);
   controls.update();
-  const keyLight = new THREE.DirectionalLight("#f6f8fc", 3.2);
+  const keyLight = new THREE2.DirectionalLight("#f6f8fc", 3.2);
   keyLight.position.set(-10, 14, 15);
   keyLight.castShadow = true;
   const shadowSize = isCompactMobile || renderer.capabilities.maxTextureSize < 2048 ? 1024 : 2048;
@@ -1054,20 +1349,20 @@ function mountPureWatchAppCore(container, options) {
   keyLight.shadow.normalBias = 0.015;
   keyLight.shadow.radius = 3;
   scene.add(keyLight);
-  const rimLight = new THREE.DirectionalLight("#FF8C42", 2.9);
+  const rimLight = new THREE2.DirectionalLight("#FF8C42", 2.9);
   rimLight.position.set(12, 4, -12);
   scene.add(rimLight);
-  const amberKiss = new THREE.PointLight("#FF8C42", 1.1, 18, 2);
+  const amberKiss = new THREE2.PointLight("#FF8C42", 1.1, 18, 2);
   amberKiss.position.set(6.5, 3.2, 5.4);
   scene.add(amberKiss);
-  const fillLight = new THREE.DirectionalLight("#c4ccd9", 0.38);
+  const fillLight = new THREE2.DirectionalLight("#c4ccd9", 0.38);
   fillLight.position.set(10, -2, 12);
   scene.add(fillLight);
-  const backFill = new THREE.DirectionalLight("#d0d6e0", 0.72);
+  const backFill = new THREE2.DirectionalLight("#d0d6e0", 0.72);
   backFill.position.set(-4, 6, -14);
   scene.add(backFill);
-  scene.add(new THREE.HemisphereLight("#8c96a6", "#24140a", 0.2));
-  const matTitanium = new THREE.MeshPhysicalMaterial({
+  scene.add(new THREE2.HemisphereLight("#8c96a6", "#24140a", 0.2));
+  const matTitanium = new THREE2.MeshPhysicalMaterial({
     color: "#a6abb2",
     map: tex.titaniumMap,
     bumpMap: tex.titaniumBump,
@@ -1078,7 +1373,7 @@ function mountPureWatchAppCore(container, options) {
     clearcoat: 0.2,
     envMapIntensity: 1.35
   });
-  const matTiVert = new THREE.MeshPhysicalMaterial({
+  const matTiVert = new THREE2.MeshPhysicalMaterial({
     color: "#a6abb2",
     map: tex.titaniumVertMap,
     bumpMap: tex.titaniumBump,
@@ -1089,14 +1384,14 @@ function mountPureWatchAppCore(container, options) {
     clearcoat: 0.2,
     envMapIntensity: 1.35
   });
-  const matTiPolished = new THREE.MeshPhysicalMaterial({
+  const matTiPolished = new THREE2.MeshPhysicalMaterial({
     color: "#9aa0a8",
     metalness: 0.96,
     roughness: 0.14,
     clearcoat: 0.34,
     envMapIntensity: 1.5
   });
-  const matBridgeSilver = new THREE.MeshPhysicalMaterial({
+  const matBridgeSilver = new THREE2.MeshPhysicalMaterial({
     color: "#525760",
     map: tex.titaniumMap,
     bumpMap: tex.titaniumBump,
@@ -1105,18 +1400,18 @@ function mountPureWatchAppCore(container, options) {
     roughness: 0.3,
     envMapIntensity: 1.2
   });
-  const matDarkAnthracite = new THREE.MeshPhysicalMaterial({
+  const matDarkAnthracite = new THREE2.MeshPhysicalMaterial({
     color: "#181a1f",
     metalness: 0.82,
     roughness: 0.38,
     envMapIntensity: 0.75
   });
-  const matGasket = new THREE.MeshStandardMaterial({
+  const matGasket = new THREE2.MeshStandardMaterial({
     color: "#0a0a0c",
     roughness: 0.9,
     metalness: 0.03
   });
-  const matCarbon = new THREE.MeshPhysicalMaterial({
+  const matCarbon = new THREE2.MeshPhysicalMaterial({
     color: "#46484c",
     map: tex.forgedCarbonMap,
     bumpMap: tex.forgedCarbonBump,
@@ -1126,7 +1421,7 @@ function mountPureWatchAppCore(container, options) {
     clearcoat: 0.38,
     envMapIntensity: 0.55
   });
-  const matGoldGear = new THREE.MeshPhysicalMaterial({
+  const matGoldGear = new THREE2.MeshPhysicalMaterial({
     color: "#D97A2B",
     metalness: 0.95,
     roughness: 0.2,
@@ -1145,7 +1440,7 @@ function mountPureWatchAppCore(container, options) {
     ogCtx.fillRect(0, y, 256, 1);
   }
   const orangeMetalMap = finalizeTex(ogC, true, renderer.capabilities.getMaxAnisotropy());
-  const matRotorOrange = new THREE.MeshPhysicalMaterial({
+  const matRotorOrange = new THREE2.MeshPhysicalMaterial({
     color: "#D97A2B",
     map: orangeMetalMap,
     emissive: "#3a1800",
@@ -1155,7 +1450,7 @@ function mountPureWatchAppCore(container, options) {
     clearcoat: 0.55,
     envMapIntensity: 1.5
   });
-  const matOrangeLogo = new THREE.MeshPhysicalMaterial({
+  const matOrangeLogo = new THREE2.MeshPhysicalMaterial({
     color: "#FF8000",
     emissive: "#FF8000",
     emissiveIntensity: 0.8,
@@ -1164,13 +1459,13 @@ function mountPureWatchAppCore(container, options) {
     clearcoat: 0.9,
     envMapIntensity: 1.4
   });
-  const matSteelGear = new THREE.MeshPhysicalMaterial({
+  const matSteelGear = new THREE2.MeshPhysicalMaterial({
     color: "#8d949e",
     metalness: 0.94,
     roughness: 0.2,
     envMapIntensity: 1.35
   });
-  const matRuby = new THREE.MeshPhysicalMaterial({
+  const matRuby = new THREE2.MeshPhysicalMaterial({
     color: "#9B1050",
     emissive: "#780b3c",
     emissiveIntensity: 0.45,
@@ -1178,7 +1473,7 @@ function mountPureWatchAppCore(container, options) {
     roughness: 0.06,
     clearcoat: 1
   });
-  const matBlued = new THREE.MeshPhysicalMaterial({
+  const matBlued = new THREE2.MeshPhysicalMaterial({
     color: "#1652c2",
     emissive: "#06205a",
     emissiveIntensity: 0.25,
@@ -1187,13 +1482,13 @@ function mountPureWatchAppCore(container, options) {
     clearcoat: 0.5,
     envMapIntensity: 1.4
   });
-  const matLume = new THREE.MeshStandardMaterial({
+  const matLume = new THREE2.MeshStandardMaterial({
     color: "#FF8000",
     emissive: "#FF8000",
     emissiveIntensity: 0.8,
     roughness: 0.22
   });
-  const matSapphire = new THREE.MeshPhysicalMaterial({
+  const matSapphire = new THREE2.MeshPhysicalMaterial({
     color: "#b8c8dc",
     metalness: 0,
     roughness: 0.02,
@@ -1203,9 +1498,9 @@ function mountPureWatchAppCore(container, options) {
     transparent: true,
     opacity: 0.08,
     depthWrite: false,
-    side: THREE.DoubleSide
+    side: THREE2.DoubleSide
   });
-  const matRubber = new THREE.MeshStandardMaterial({
+  const matRubber = new THREE2.MeshStandardMaterial({
     color: "#111111",
     roughness: 0.9,
     metalness: 0.03,
@@ -1213,7 +1508,7 @@ function mountPureWatchAppCore(container, options) {
     bumpScale: 0.015,
     envMapIntensity: 0.35
   });
-  const matWeave = new THREE.MeshStandardMaterial({
+  const matWeave = new THREE2.MeshStandardMaterial({
     color: "#6e7278",
     map: tex.weaveMap,
     bumpMap: tex.weaveBump,
@@ -1222,41 +1517,41 @@ function mountPureWatchAppCore(container, options) {
     metalness: 0.14,
     envMapIntensity: 0.45
   });
-  const matDarkCavity = new THREE.MeshStandardMaterial({
+  const matDarkCavity = new THREE2.MeshStandardMaterial({
     color: "#060607",
     roughness: 0.96,
     metalness: 0.04
   });
-  const watchRoot = new THREE.Group();
+  const watchRoot = new THREE2.Group();
   watchRoot.name = "watchRoot";
   scene.add(watchRoot);
-  const caseGroup = new THREE.Group();
+  const caseGroup = new THREE2.Group();
   caseGroup.name = "caseGroup";
-  const crownGroup = new THREE.Group();
+  const crownGroup = new THREE2.Group();
   crownGroup.name = "crownGroup";
-  const bezelGroup = new THREE.Group();
+  const bezelGroup = new THREE2.Group();
   bezelGroup.name = "bezelGroup";
-  const dialGroup = new THREE.Group();
+  const dialGroup = new THREE2.Group();
   dialGroup.name = "dialGroup";
-  const movementGroup = new THREE.Group();
+  const movementGroup = new THREE2.Group();
   movementGroup.name = "movementGroup";
-  const handsGroup = new THREE.Group();
+  const handsGroup = new THREE2.Group();
   handsGroup.name = "handsGroup";
-  const crystalGroup = new THREE.Group();
+  const crystalGroup = new THREE2.Group();
   crystalGroup.name = "crystalGroup";
-  const casebackGroup = new THREE.Group();
+  const casebackGroup = new THREE2.Group();
   casebackGroup.name = "casebackGroup";
-  const strapGroup = new THREE.Group();
+  const strapGroup = new THREE2.Group();
   strapGroup.name = "strapGroup";
-  const claspGroup = new THREE.Group();
+  const claspGroup = new THREE2.Group();
   claspGroup.name = "claspGroup";
-  const springBarTop = new THREE.Group();
+  const springBarTop = new THREE2.Group();
   springBarTop.name = "springBarTop";
-  const springBarBot = new THREE.Group();
+  const springBarBot = new THREE2.Group();
   springBarBot.name = "springBarBot";
   watchRoot.add(caseGroup, crownGroup, bezelGroup, dialGroup, movementGroup, handsGroup, crystalGroup, casebackGroup, springBarTop, springBarBot, strapGroup, claspGroup);
-  const dummy = new THREE.Object3D();
-  const caseBodyGeom = new THREE.ExtrudeGeometry(makeCaseBodyShape(true), {
+  const dummy = new THREE2.Object3D();
+  const caseBodyGeom = new THREE2.ExtrudeGeometry(makeCaseBodyShape(true), {
     depth: 5.4 * MM,
     bevelEnabled: true,
     bevelThickness: 0.35 * MM,
@@ -1265,25 +1560,25 @@ function mountPureWatchAppCore(container, options) {
     curveSegments: 64
   });
   caseBodyGeom.translate(0, 0, -2.7 * MM);
-  const caseBody = new THREE.Mesh(caseBodyGeom, matTitanium);
+  const caseBody = new THREE2.Mesh(caseBodyGeom, matTitanium);
   caseBody.position.z = 0 * MM;
   caseBody.castShadow = true;
   caseBody.receiveShadow = true;
   caseGroup.add(caseBody);
-  const linerGeom = new THREE.CylinderGeometry(16.15 * MM, 16.15 * MM, 6.2 * MM, 64, 1, true);
+  const linerGeom = new THREE2.CylinderGeometry(16.15 * MM, 16.15 * MM, 6.2 * MM, 64, 1, true);
   linerGeom.rotateX(Math.PI / 2);
-  const liner = new THREE.Mesh(linerGeom, matDarkCavity);
+  const liner = new THREE2.Mesh(linerGeom, matDarkCavity);
   liner.position.z = 0 * MM;
-  const spacerShape = new THREE.Shape();
+  const spacerShape = new THREE2.Shape();
   spacerShape.absarc(0, 0, 16.18 * MM, 0, Math.PI * 2, false);
-  const spacerHole = new THREE.Path();
+  const spacerHole = new THREE2.Path();
   spacerHole.absarc(0, 0, 15.55 * MM, 0, Math.PI * 2, true);
   spacerShape.holes.push(spacerHole);
-  const spacerGeom = new THREE.ExtrudeGeometry(spacerShape, { depth: 4.2 * MM, bevelEnabled: false, curveSegments: 64 });
+  const spacerGeom = new THREE2.ExtrudeGeometry(spacerShape, { depth: 4.2 * MM, bevelEnabled: false, curveSegments: 64 });
   spacerGeom.translate(0, 0, -2.1 * MM);
-  const spacerRing = new THREE.Mesh(spacerGeom, matDarkAnthracite);
+  const spacerRing = new THREE2.Mesh(spacerGeom, matDarkAnthracite);
   caseGroup.add(liner, spacerRing);
-  const lugEndShape = new THREE.Shape();
+  const lugEndShape = new THREE2.Shape();
   lugEndShape.moveTo(-12.6 * MM, 0);
   lugEndShape.lineTo(12.6 * MM, 0);
   lugEndShape.lineTo(11.8 * MM, 5.2 * MM);
@@ -1293,7 +1588,7 @@ function mountPureWatchAppCore(container, options) {
   lugEndShape.lineTo(-5.2 * MM, 5.2 * MM);
   lugEndShape.lineTo(-11.8 * MM, 5.2 * MM);
   lugEndShape.closePath();
-  const lugEndGeom = new THREE.ExtrudeGeometry(lugEndShape, {
+  const lugEndGeom = new THREE2.ExtrudeGeometry(lugEndShape, {
     depth: 5 * MM,
     bevelEnabled: true,
     bevelThickness: 0.22 * MM,
@@ -1302,18 +1597,18 @@ function mountPureWatchAppCore(container, options) {
   });
   lugEndGeom.translate(0, 0, -2.5 * MM);
   [1, -1].forEach((s) => {
-    const endBlock = new THREE.Mesh(lugEndGeom, matTiVert);
+    const endBlock = new THREE2.Mesh(lugEndGeom, matTiVert);
     endBlock.position.set(0, s * 20.6 * MM, 0.2 * MM);
     if (s === -1) endBlock.rotation.z = Math.PI;
     endBlock.castShadow = true;
     endBlock.receiveShadow = true;
     caseGroup.add(endBlock);
   });
-  const sideScrewCollarGeom = new THREE.CylinderGeometry(1.45 * MM, 1.45 * MM, 0.55 * MM, 16);
+  const sideScrewCollarGeom = new THREE2.CylinderGeometry(1.45 * MM, 1.45 * MM, 0.55 * MM, 16);
   sideScrewCollarGeom.rotateZ(Math.PI / 2);
   const sideScrewGeom = makeHexScrewGeom(2.2, 0.72);
-  const sideCollars = new THREE.InstancedMesh(sideScrewCollarGeom, matDarkAnthracite, 4);
-  const sideScrews = new THREE.InstancedMesh(sideScrewGeom, matTiPolished, 4);
+  const sideCollars = new THREE2.InstancedMesh(sideScrewCollarGeom, matDarkAnthracite, 4);
+  const sideScrews = new THREE2.InstancedMesh(sideScrewGeom, matTiPolished, 4);
   [
     [12.35, 22.8],
     [-12.35, 22.8],
@@ -1338,28 +1633,28 @@ function mountPureWatchAppCore(container, options) {
     [1, springBarTop],
     [-1, springBarBot]
   ].forEach(([s, barGrp]) => {
-    const shaftGeom = new THREE.CylinderGeometry(0.62 * MM, 0.62 * MM, 24.4 * MM, 16);
+    const shaftGeom = new THREE2.CylinderGeometry(0.62 * MM, 0.62 * MM, 24.4 * MM, 16);
     shaftGeom.rotateZ(Math.PI / 2);
-    const shaft = new THREE.Mesh(shaftGeom, matSteelGear);
-    const colGeom = new THREE.CylinderGeometry(0.95 * MM, 0.95 * MM, 1.4 * MM, 16);
+    const shaft = new THREE2.Mesh(shaftGeom, matSteelGear);
+    const colGeom = new THREE2.CylinderGeometry(0.95 * MM, 0.95 * MM, 1.4 * MM, 16);
     colGeom.rotateZ(Math.PI / 2);
-    const colL = new THREE.Mesh(colGeom, matTiPolished);
+    const colL = new THREE2.Mesh(colGeom, matTiPolished);
     colL.position.x = -11.4 * MM;
-    const colR = new THREE.Mesh(colGeom, matTiPolished);
+    const colR = new THREE2.Mesh(colGeom, matTiPolished);
     colR.position.x = 11.4 * MM;
-    const midSleeveGeom = new THREE.CylinderGeometry(0.84 * MM, 0.84 * MM, 9.8 * MM, 16);
+    const midSleeveGeom = new THREE2.CylinderGeometry(0.84 * MM, 0.84 * MM, 9.8 * MM, 16);
     midSleeveGeom.rotateZ(Math.PI / 2);
-    const midSleeve = new THREE.Mesh(midSleeveGeom, matDarkAnthracite);
+    const midSleeve = new THREE2.Mesh(midSleeveGeom, matDarkAnthracite);
     barGrp.add(shaft, colL, colR, midSleeve);
     barGrp.position.set(0, s * 22.8 * MM, 0.12 * MM);
   });
-  const railShape = new THREE.Shape();
+  const railShape = new THREE2.Shape();
   railShape.moveTo(-6.2 * MM, -0.45 * MM);
   railShape.lineTo(6.2 * MM, -0.45 * MM);
   railShape.lineTo(5.6 * MM, 0.45 * MM);
   railShape.lineTo(-5.6 * MM, 0.45 * MM);
   railShape.closePath();
-  const railGeom = new THREE.ExtrudeGeometry(railShape, {
+  const railGeom = new THREE2.ExtrudeGeometry(railShape, {
     depth: 0.36 * MM,
     bevelEnabled: true,
     bevelThickness: 0.06 * MM,
@@ -1368,18 +1663,18 @@ function mountPureWatchAppCore(container, options) {
   });
   railGeom.translate(0, 0, -0.18 * MM);
   [-2.05, 2.05].forEach((rz) => {
-    const rail = new THREE.Mesh(railGeom, matTiPolished);
+    const rail = new THREE2.Mesh(railGeom, matTiPolished);
     rail.rotation.set(0, -Math.PI * 0.5, Math.PI * 0.5);
     rail.position.set(-24.42 * MM, 0, rz * MM);
     caseGroup.add(rail);
   });
-  const flankGrp = new THREE.Group();
+  const flankGrp = new THREE2.Group();
   flankGrp.position.set(-24.46 * MM, 0, 0.08 * MM);
   flankGrp.rotation.y = -Math.PI * 0.5;
   flankGrp.rotation.z = Math.PI * 0.5;
-  const flankPlate = new THREE.Mesh(
-    new THREE.PlaneGeometry(11.4 * MM, 3.1 * MM),
-    new THREE.MeshPhysicalMaterial({
+  const flankPlate = new THREE2.Mesh(
+    new THREE2.PlaneGeometry(11.4 * MM, 3.1 * MM),
+    new THREE2.MeshPhysicalMaterial({
       color: "#a6abb2",
       map: tex.flankSigMap,
       metalness: 0.84,
@@ -1393,23 +1688,23 @@ function mountPureWatchAppCore(container, options) {
   flankGrp.add(flankPlate);
   caseGroup.add(flankGrp);
   [-2.05, 2.05].forEach((rz) => {
-    const rRail = new THREE.Mesh(railGeom, matTiPolished);
+    const rRail = new THREE2.Mesh(railGeom, matTiPolished);
     rRail.rotation.set(0, Math.PI * 0.5, -Math.PI * 0.5);
     rRail.position.set(24.42 * MM, 0, rz * MM);
     caseGroup.add(rRail);
   });
-  const boreGeom = new THREE.CylinderGeometry(1.65 * MM, 1.65 * MM, 1.2 * MM, 24);
+  const boreGeom = new THREE2.CylinderGeometry(1.65 * MM, 1.65 * MM, 1.2 * MM, 24);
   boreGeom.rotateZ(Math.PI / 2);
-  const crownBore = new THREE.Mesh(boreGeom, matDarkCavity);
+  const crownBore = new THREE2.Mesh(boreGeom, matDarkCavity);
   crownBore.position.set(24.15 * MM, 0, 0.15 * MM);
   caseGroup.add(crownBore);
-  const cgTopShape = new THREE.Shape();
+  const cgTopShape = new THREE2.Shape();
   cgTopShape.moveTo(0, 3.8 * MM);
   cgTopShape.lineTo(2.4 * MM, 4.6 * MM);
   cgTopShape.lineTo(2.8 * MM, 7.6 * MM);
   cgTopShape.lineTo(0, 9.6 * MM);
   cgTopShape.closePath();
-  const cgTopGeom = new THREE.ExtrudeGeometry(cgTopShape, {
+  const cgTopGeom = new THREE2.ExtrudeGeometry(cgTopShape, {
     depth: 4.8 * MM,
     bevelEnabled: true,
     bevelThickness: 0.16 * MM,
@@ -1417,13 +1712,13 @@ function mountPureWatchAppCore(container, options) {
     bevelSegments: 2
   });
   cgTopGeom.translate(0, 0, -2.4 * MM);
-  const cgBotShape = new THREE.Shape();
+  const cgBotShape = new THREE2.Shape();
   cgBotShape.moveTo(0, -9.6 * MM);
   cgBotShape.lineTo(2.8 * MM, -7.6 * MM);
   cgBotShape.lineTo(2.4 * MM, -4.6 * MM);
   cgBotShape.lineTo(0, -3.8 * MM);
   cgBotShape.closePath();
-  const cgBotGeom = new THREE.ExtrudeGeometry(cgBotShape, {
+  const cgBotGeom = new THREE2.ExtrudeGeometry(cgBotShape, {
     depth: 4.8 * MM,
     bevelEnabled: true,
     bevelThickness: 0.16 * MM,
@@ -1432,34 +1727,34 @@ function mountPureWatchAppCore(container, options) {
   });
   cgBotGeom.translate(0, 0, -2.4 * MM);
   [cgTopGeom, cgBotGeom].forEach((geom) => {
-    const cg = new THREE.Mesh(geom, matTitanium);
+    const cg = new THREE2.Mesh(geom, matTitanium);
     cg.position.set(22.6 * MM, 0, 0.15 * MM);
     cg.castShadow = true;
     caseGroup.add(cg);
   });
-  const crownTubeGeom = new THREE.CylinderGeometry(1.52 * MM, 1.52 * MM, 2.4 * MM, 24);
+  const crownTubeGeom = new THREE2.CylinderGeometry(1.52 * MM, 1.52 * MM, 2.4 * MM, 24);
   crownTubeGeom.rotateZ(Math.PI / 2);
-  const crownTube = new THREE.Mesh(crownTubeGeom, matTiPolished);
+  const crownTube = new THREE2.Mesh(crownTubeGeom, matTiPolished);
   crownTube.position.set(23.55 * MM, 0, 0.15 * MM);
-  const crownGasket = new THREE.Mesh(new THREE.TorusGeometry(1.56 * MM, 0.18 * MM, 12, 28), matGasket);
+  const crownGasket = new THREE2.Mesh(new THREE2.TorusGeometry(1.56 * MM, 0.18 * MM, 12, 28), matGasket);
   crownGasket.rotation.y = Math.PI / 2;
   crownGasket.position.set(23.85 * MM, 0, 0.15 * MM);
-  const windingStemGeom = new THREE.CylinderGeometry(0.42 * MM, 0.42 * MM, 13.4 * MM, 16);
+  const windingStemGeom = new THREE2.CylinderGeometry(0.42 * MM, 0.42 * MM, 13.4 * MM, 16);
   windingStemGeom.rotateZ(Math.PI / 2);
-  const windingStem = new THREE.Mesh(windingStemGeom, matSteelGear);
+  const windingStem = new THREE2.Mesh(windingStemGeom, matSteelGear);
   windingStem.position.set(18.2 * MM, 0, 0.15 * MM);
-  const clutchPinionGeom = new THREE.CylinderGeometry(1.12 * MM, 1.12 * MM, 1.8 * MM, 12);
+  const clutchPinionGeom = new THREE2.CylinderGeometry(1.12 * MM, 1.12 * MM, 1.8 * MM, 12);
   clutchPinionGeom.rotateZ(Math.PI / 2);
-  const clutchPinion = new THREE.Mesh(clutchPinionGeom, matSteelGear);
+  const clutchPinion = new THREE2.Mesh(clutchPinionGeom, matSteelGear);
   clutchPinion.position.set(12.2 * MM, 0, 0.15 * MM);
   crownGroup.add(crownTube, crownGasket, windingStem, clutchPinion);
-  const crownPivot = new THREE.Group();
+  const crownPivot = new THREE2.Group();
   crownPivot.position.set(25.2 * MM, 0, 0.15 * MM);
-  const crownBodyGeom = new THREE.CylinderGeometry(3.85 * MM, 4.05 * MM, 3.2 * MM, 32);
+  const crownBodyGeom = new THREE2.CylinderGeometry(3.85 * MM, 4.05 * MM, 3.2 * MM, 32);
   crownBodyGeom.rotateZ(Math.PI / 2);
-  crownPivot.add(new THREE.Mesh(crownBodyGeom, matDarkAnthracite));
-  const fluteGeom = new THREE.BoxGeometry(2.85 * MM, 0.72 * MM, 0.62 * MM);
-  const flutes = new THREE.InstancedMesh(fluteGeom, matTiPolished, 12);
+  crownPivot.add(new THREE2.Mesh(crownBodyGeom, matDarkAnthracite));
+  const fluteGeom = new THREE2.BoxGeometry(2.85 * MM, 0.72 * MM, 0.62 * MM);
+  const flutes = new THREE2.InstancedMesh(fluteGeom, matTiPolished, 12);
   for (let i = 0; i < 12; i++) {
     const a = i / 12 * Math.PI * 2;
     dummy.position.set(0, Math.cos(a) * 3.92 * MM, Math.sin(a) * 3.92 * MM);
@@ -1470,12 +1765,12 @@ function mountPureWatchAppCore(container, options) {
   flutes.instanceMatrix.needsUpdate = true;
   flutes.computeBoundingSphere();
   crownPivot.add(flutes);
-  const capCollarShape = new THREE.Shape();
+  const capCollarShape = new THREE2.Shape();
   capCollarShape.absarc(0, 0, 3.96 * MM, 0, Math.PI * 2, false);
-  const capCollarHole = new THREE.Path();
+  const capCollarHole = new THREE2.Path();
   capCollarHole.absarc(0, 0, 2.72 * MM, 0, Math.PI * 2, true);
   capCollarShape.holes.push(capCollarHole);
-  const capCollarGeom = new THREE.ExtrudeGeometry(capCollarShape, {
+  const capCollarGeom = new THREE2.ExtrudeGeometry(capCollarShape, {
     depth: 0.45 * MM,
     bevelEnabled: true,
     bevelThickness: 0.08 * MM,
@@ -1483,23 +1778,23 @@ function mountPureWatchAppCore(container, options) {
     bevelSegments: 2,
     curveSegments: 36
   });
-  const capCollar = new THREE.Mesh(capCollarGeom, matTiPolished);
+  const capCollar = new THREE2.Mesh(capCollarGeom, matTiPolished);
   capCollar.rotation.y = Math.PI / 2;
   capCollar.position.x = 1.42 * MM;
-  const capFloorGeom = new THREE.CylinderGeometry(2.74 * MM, 2.74 * MM, 0.24 * MM, 32);
+  const capFloorGeom = new THREE2.CylinderGeometry(2.74 * MM, 2.74 * MM, 0.24 * MM, 32);
   capFloorGeom.rotateZ(Math.PI / 2);
-  const capFloor = new THREE.Mesh(capFloorGeom, matDarkCavity);
+  const capFloor = new THREE2.Mesh(capFloorGeom, matDarkCavity);
   capFloor.position.x = 1.56 * MM;
-  const crownN = new THREE.Mesh(makeNiapolorNGeometry(4.2, 2.65, 0.52), matOrangeLogo);
+  const crownN = new THREE2.Mesh(makeNiapolorNGeometry(4.2, 2.65, 0.52), matOrangeLogo);
   crownN.rotation.y = Math.PI / 2;
   crownN.position.x = 1.66 * MM;
   crownPivot.add(capCollar, capFloor, crownN);
   crownGroup.add(crownPivot);
   const bezelShape = makeOctagonShape(21.6);
-  const bezelHole = new THREE.Path();
+  const bezelHole = new THREE2.Path();
   bezelHole.absarc(0, 0, 19.3 * MM, 0, Math.PI * 2, true);
   bezelShape.holes.push(bezelHole);
-  const bezelGeom = new THREE.ExtrudeGeometry(bezelShape, {
+  const bezelGeom = new THREE2.ExtrudeGeometry(bezelShape, {
     depth: 1.55 * MM,
     bevelEnabled: true,
     bevelThickness: 0.25 * MM,
@@ -1508,17 +1803,17 @@ function mountPureWatchAppCore(container, options) {
     curveSegments: 72
   });
   bezelGeom.translate(0, 0, -0.775 * MM);
-  const bezelMesh = new THREE.Mesh(bezelGeom, matTitanium);
+  const bezelMesh = new THREE2.Mesh(bezelGeom, matTitanium);
   bezelMesh.position.z = 3.85 * MM;
   bezelMesh.castShadow = true;
   bezelMesh.receiveShadow = true;
   bezelGroup.add(bezelMesh);
-  const cbShape = new THREE.Shape();
+  const cbShape = new THREE2.Shape();
   cbShape.absarc(0, 0, 19.55 * MM, 0, Math.PI * 2, false);
-  const cbHole = new THREE.Path();
+  const cbHole = new THREE2.Path();
   cbHole.absarc(0, 0, 16.5 * MM, 0, Math.PI * 2, true);
   cbShape.holes.push(cbHole);
-  const cbGeom = new THREE.ExtrudeGeometry(cbShape, {
+  const cbGeom = new THREE2.ExtrudeGeometry(cbShape, {
     depth: 1.3 * MM,
     bevelEnabled: true,
     bevelThickness: 0.08 * MM,
@@ -1527,15 +1822,15 @@ function mountPureWatchAppCore(container, options) {
     curveSegments: 72
   });
   cbGeom.translate(0, 0, -0.65 * MM);
-  const carbonBezel = new THREE.Mesh(cbGeom, matCarbon);
+  const carbonBezel = new THREE2.Mesh(cbGeom, matCarbon);
   carbonBezel.position.z = 3.92 * MM;
   bezelGroup.add(carbonBezel);
-  const innerCollarShape = new THREE.Shape();
+  const innerCollarShape = new THREE2.Shape();
   innerCollarShape.absarc(0, 0, 16.82 * MM, 0, Math.PI * 2, false);
-  const innerCollarHole = new THREE.Path();
+  const innerCollarHole = new THREE2.Path();
   innerCollarHole.absarc(0, 0, 16.15 * MM, 0, Math.PI * 2, true);
   innerCollarShape.holes.push(innerCollarHole);
-  const innerCollarGeom = new THREE.ExtrudeGeometry(innerCollarShape, {
+  const innerCollarGeom = new THREE2.ExtrudeGeometry(innerCollarShape, {
     depth: 0.8 * MM,
     bevelEnabled: true,
     bevelThickness: 0.14 * MM,
@@ -1544,16 +1839,16 @@ function mountPureWatchAppCore(container, options) {
     curveSegments: 72
   });
   innerCollarGeom.translate(0, 0, -0.4 * MM);
-  const innerCollar = new THREE.Mesh(innerCollarGeom, matTiPolished);
+  const innerCollar = new THREE2.Mesh(innerCollarGeom, matTiPolished);
   innerCollar.position.z = 4.38 * MM;
   bezelGroup.add(innerCollar);
-  const bossGeom = new THREE.CylinderGeometry(2.1 * MM, 2.25 * MM, 0.9 * MM, 6);
+  const bossGeom = new THREE2.CylinderGeometry(2.1 * MM, 2.25 * MM, 0.9 * MM, 6);
   bossGeom.rotateX(Math.PI / 2);
-  const bezelBosses = new THREE.InstancedMesh(bossGeom, matTitanium, 8);
+  const bezelBosses = new THREE2.InstancedMesh(bossGeom, matTitanium, 8);
   const hexScrewGeom = makeHexScrewGeom(3.2, 0.95);
-  const bezelScrews = new THREE.InstancedMesh(hexScrewGeom, matTiPolished, 8);
+  const bezelScrews = new THREE2.InstancedMesh(hexScrewGeom, matTiPolished, 8);
   OCT_SCREW_DEGS.forEach((deg, i) => {
-    const a = THREE.MathUtils.degToRad(deg);
+    const a = THREE2.MathUtils.degToRad(deg);
     const rx = Math.cos(a) * 19.35 * MM;
     const ry = Math.sin(a) * 19.35 * MM;
     dummy.position.set(rx, ry, 4.55 * MM);
@@ -1570,12 +1865,12 @@ function mountPureWatchAppCore(container, options) {
   bezelBosses.computeBoundingSphere();
   bezelScrews.computeBoundingSphere();
   bezelGroup.add(bezelBosses, bezelScrews);
-  const outerDialShape = new THREE.Shape();
+  const outerDialShape = new THREE2.Shape();
   outerDialShape.absarc(0, 0, 16.2 * MM, 0, Math.PI * 2, false);
-  const outerDialHole = new THREE.Path();
+  const outerDialHole = new THREE2.Path();
   outerDialHole.absarc(0, 0, 15.15 * MM, 0, Math.PI * 2, true);
   outerDialShape.holes.push(outerDialHole);
-  const outerDialGeom = new THREE.ExtrudeGeometry(outerDialShape, {
+  const outerDialGeom = new THREE2.ExtrudeGeometry(outerDialShape, {
     depth: 0.9 * MM,
     bevelEnabled: true,
     bevelThickness: 0.08 * MM,
@@ -1584,26 +1879,26 @@ function mountPureWatchAppCore(container, options) {
     curveSegments: 72
   });
   outerDialGeom.translate(0, 0, -0.45 * MM);
-  const outerDialRing = new THREE.Mesh(outerDialGeom, matDarkAnthracite);
+  const outerDialRing = new THREE2.Mesh(outerDialGeom, matDarkAnthracite);
   outerDialRing.position.z = 3 * MM;
   dialGroup.add(outerDialRing);
-  const rehaut = new THREE.Mesh(
+  const rehaut = new THREE2.Mesh(
     makeConicalRehautGeom(14.9, 16.22, 3.35, 4.52, 96),
-    new THREE.MeshStandardMaterial({ map: tex.rehautMap, roughness: 0.42, metalness: 0.22, side: THREE.DoubleSide })
+    new THREE2.MeshStandardMaterial({ map: tex.rehautMap, roughness: 0.42, metalness: 0.22, side: THREE2.DoubleSide })
   );
   dialGroup.add(rehaut);
   const bridgeAngles = [28, 62, 118, 152, 208, 240, 300, 332];
-  const spokeShape = new THREE.Shape();
+  const spokeShape = new THREE2.Shape();
   spokeShape.moveTo(-0.78 * MM, 2.2 * MM);
   spokeShape.lineTo(0.78 * MM, 2.2 * MM);
   spokeShape.quadraticCurveTo(0.9 * MM, 7.2 * MM, 1.32 * MM, 14.9 * MM);
   spokeShape.lineTo(-1.32 * MM, 14.9 * MM);
   spokeShape.quadraticCurveTo(-0.9 * MM, 7.2 * MM, -0.78 * MM, 2.2 * MM);
   spokeShape.closePath();
-  const spokeSlot = new THREE.Path();
+  const spokeSlot = new THREE2.Path();
   spokeSlot.absarc(0, 9.8 * MM, 0.44 * MM, 0, Math.PI * 2, true);
   spokeShape.holes.push(spokeSlot);
-  const spokeGeom = new THREE.ExtrudeGeometry(spokeShape, {
+  const spokeGeom = new THREE2.ExtrudeGeometry(spokeShape, {
     depth: 0.72 * MM,
     bevelEnabled: true,
     bevelThickness: 0.08 * MM,
@@ -1612,20 +1907,20 @@ function mountPureWatchAppCore(container, options) {
   });
   spokeGeom.translate(0, 0, -0.36 * MM);
   bridgeAngles.forEach((deg) => {
-    const a = THREE.MathUtils.degToRad(deg);
-    const arm = new THREE.Mesh(spokeGeom, matBridgeSilver);
+    const a = THREE2.MathUtils.degToRad(deg);
+    const arm = new THREE2.Mesh(spokeGeom, matBridgeSilver);
     arm.position.set(0, 0, 2.86 * MM);
     arm.rotation.z = a - Math.PI * 0.5;
     arm.castShadow = true;
     arm.receiveShadow = true;
     dialGroup.add(arm);
   });
-  const midArchShape = new THREE.Shape();
+  const midArchShape = new THREE2.Shape();
   midArchShape.absarc(0, 0, 7.6 * MM, 0, Math.PI * 2, false);
-  const midArchHole = new THREE.Path();
+  const midArchHole = new THREE2.Path();
   midArchHole.absarc(0, 0, 6.1 * MM, 0, Math.PI * 2, true);
   midArchShape.holes.push(midArchHole);
-  const midArchGeom = new THREE.ExtrudeGeometry(midArchShape, {
+  const midArchGeom = new THREE2.ExtrudeGeometry(midArchShape, {
     depth: 0.7 * MM,
     bevelEnabled: true,
     bevelThickness: 0.08 * MM,
@@ -1634,14 +1929,14 @@ function mountPureWatchAppCore(container, options) {
     curveSegments: 64
   });
   midArchGeom.translate(0, 0, -0.35 * MM);
-  const midArch = new THREE.Mesh(midArchGeom, matBridgeSilver);
+  const midArch = new THREE2.Mesh(midArchGeom, matBridgeSilver);
   midArch.position.z = 2.88 * MM;
   dialGroup.add(midArch);
-  const microScrewGeom = new THREE.CylinderGeometry(0.32 * MM, 0.32 * MM, 0.24 * MM, 12);
+  const microScrewGeom = new THREE2.CylinderGeometry(0.32 * MM, 0.32 * MM, 0.24 * MM, 12);
   microScrewGeom.rotateX(Math.PI / 2);
-  const bridgeMicroScrews = new THREE.InstancedMesh(microScrewGeom, matTiPolished, bridgeAngles.length);
+  const bridgeMicroScrews = new THREE2.InstancedMesh(microScrewGeom, matTiPolished, bridgeAngles.length);
   bridgeAngles.forEach((deg, i) => {
-    const a = THREE.MathUtils.degToRad(deg);
+    const a = THREE2.MathUtils.degToRad(deg);
     dummy.position.set(Math.cos(a) * 6.85 * MM, Math.sin(a) * 6.85 * MM, 3.3 * MM);
     dummy.rotation.set(0, 0, 0);
     dummy.updateMatrix();
@@ -1650,12 +1945,12 @@ function mountPureWatchAppCore(container, options) {
   bridgeMicroScrews.instanceMatrix.needsUpdate = true;
   bridgeMicroScrews.computeBoundingSphere();
   dialGroup.add(bridgeMicroScrews);
-  const tFrameShape = new THREE.Shape();
+  const tFrameShape = new THREE2.Shape();
   tFrameShape.absarc(0, -7.8 * MM, 5.15 * MM, 0, Math.PI * 2, false);
-  const tFrameHole = new THREE.Path();
+  const tFrameHole = new THREE2.Path();
   tFrameHole.absarc(0, -7.8 * MM, 4.15 * MM, 0, Math.PI * 2, true);
   tFrameShape.holes.push(tFrameHole);
-  const tFrameGeom = new THREE.ExtrudeGeometry(tFrameShape, {
+  const tFrameGeom = new THREE2.ExtrudeGeometry(tFrameShape, {
     depth: 0.78 * MM,
     bevelEnabled: true,
     bevelThickness: 0.08 * MM,
@@ -1663,24 +1958,24 @@ function mountPureWatchAppCore(container, options) {
     bevelSegments: 2
   });
   tFrameGeom.translate(0, 0, -0.39 * MM);
-  const tFrame = new THREE.Mesh(tFrameGeom, matBridgeSilver);
+  const tFrame = new THREE2.Mesh(tFrameGeom, matBridgeSilver);
   tFrame.position.z = 2.9 * MM;
   dialGroup.add(tFrame);
-  const indShape = new THREE.Shape();
+  const indShape = new THREE2.Shape();
   indShape.moveTo(-1.05 * MM, -2.55 * MM);
   indShape.lineTo(1.05 * MM, -2.55 * MM);
   indShape.quadraticCurveTo(1.42 * MM, 0, 1.05 * MM, 2.55 * MM);
   indShape.lineTo(-1.05 * MM, 2.55 * MM);
   indShape.quadraticCurveTo(-1.42 * MM, 0, -1.05 * MM, -2.55 * MM);
   indShape.closePath();
-  const indWin = new THREE.Path();
+  const indWin = new THREE2.Path();
   indWin.moveTo(-0.56 * MM, -1.78 * MM);
   indWin.lineTo(0.56 * MM, -1.78 * MM);
   indWin.lineTo(0.56 * MM, 1.78 * MM);
   indWin.lineTo(-0.56 * MM, 1.78 * MM);
   indWin.closePath();
   indShape.holes.push(indWin);
-  const indGeom = new THREE.ExtrudeGeometry(indShape, {
+  const indGeom = new THREE2.ExtrudeGeometry(indShape, {
     depth: 0.62 * MM,
     bevelEnabled: true,
     bevelThickness: 0.08 * MM,
@@ -1688,12 +1983,12 @@ function mountPureWatchAppCore(container, options) {
     bevelSegments: 2
   });
   indGeom.translate(0, 0, -0.31 * MM);
-  const indBridge = new THREE.Mesh(indGeom, matBridgeSilver);
+  const indBridge = new THREE2.Mesh(indGeom, matBridgeSilver);
   indBridge.position.set(10.6 * MM, 0, 2.86 * MM);
-  const indDrum = new THREE.Mesh(new THREE.CylinderGeometry(0.46 * MM, 0.46 * MM, 3.65 * MM, 18), matDarkAnthracite);
+  const indDrum = new THREE2.Mesh(new THREE2.CylinderGeometry(0.46 * MM, 0.46 * MM, 3.65 * MM, 18), matDarkAnthracite);
   indDrum.position.set(10.6 * MM, 0, 2.82 * MM);
-  const drumRibGeom = new THREE.CylinderGeometry(0.54 * MM, 0.54 * MM, 0.14 * MM, 18);
-  const drumTeeth = new THREE.InstancedMesh(drumRibGeom, matTiPolished, 7);
+  const drumRibGeom = new THREE2.CylinderGeometry(0.54 * MM, 0.54 * MM, 0.14 * MM, 18);
+  const drumTeeth = new THREE2.InstancedMesh(drumRibGeom, matTiPolished, 7);
   for (let i = 0; i < 7; i++) {
     dummy.position.set(10.6 * MM, (-1.35 + i * 0.45) * MM, 2.82 * MM);
     dummy.rotation.set(0, 0, 0);
@@ -1702,15 +1997,15 @@ function mountPureWatchAppCore(container, options) {
   }
   drumTeeth.instanceMatrix.needsUpdate = true;
   drumTeeth.computeBoundingSphere();
-  const indPinTop = new THREE.Mesh(new THREE.CylinderGeometry(0.2 * MM, 0.2 * MM, 0.85 * MM, 10), matTiPolished);
+  const indPinTop = new THREE2.Mesh(new THREE2.CylinderGeometry(0.2 * MM, 0.2 * MM, 0.85 * MM, 10), matTiPolished);
   indPinTop.position.set(10.6 * MM, 2.1 * MM, 2.82 * MM);
   const indPinBot = indPinTop.clone();
   indPinBot.position.y = -2.1 * MM;
   dialGroup.add(indBridge, indDrum, drumTeeth, indPinTop, indPinBot);
-  const batonFrameGeom = new THREE.BoxGeometry(1.12 * MM, 2.65 * MM, 0.56 * MM);
-  const batonLumeGeom = new THREE.BoxGeometry(0.66 * MM, 2.1 * MM, 0.24 * MM);
-  const batonFrames = new THREE.InstancedMesh(batonFrameGeom, matTiPolished, 12);
-  const batonLumes = new THREE.InstancedMesh(batonLumeGeom, matLume, 12);
+  const batonFrameGeom = new THREE2.BoxGeometry(1.12 * MM, 2.65 * MM, 0.56 * MM);
+  const batonLumeGeom = new THREE2.BoxGeometry(0.66 * MM, 2.1 * MM, 0.24 * MM);
+  const batonFrames = new THREE2.InstancedMesh(batonFrameGeom, matTiPolished, 12);
+  const batonLumes = new THREE2.InstancedMesh(batonLumeGeom, matLume, 12);
   let bIdx = 0;
   for (let i = 0; i < 12; i++) {
     const a = i / 12 * Math.PI * 2;
@@ -1746,12 +2041,12 @@ function mountPureWatchAppCore(container, options) {
   batonFrames.computeBoundingSphere();
   batonLumes.computeBoundingSphere();
   dialGroup.add(batonFrames, batonLumes);
-  const dialN = new THREE.Mesh(makeNiapolorNGeometry(7, 4.38, 0.44), matOrangeLogo);
+  const dialN = new THREE2.Mesh(makeNiapolorNGeometry(7, 4.38, 0.44), matOrangeLogo);
   dialN.position.set(0, 10.25 * MM, 3.55 * MM);
   dialGroup.add(dialN);
-  const topPlaque = new THREE.Mesh(
+  const topPlaque = new THREE2.Mesh(
     makeCurvedArcPlaque(5.5, 7.6, Math.PI * 0.5, 1.12, false),
-    new THREE.MeshPhysicalMaterial({
+    new THREE2.MeshPhysicalMaterial({
       color: "#a6abb2",
       map: tex.dialTopMap,
       metalness: 0.85,
@@ -1763,22 +2058,22 @@ function mountPureWatchAppCore(container, options) {
   );
   topPlaque.position.z = 3.36 * MM;
   dialGroup.add(topPlaque);
-  const chatonGeom = new THREE.CylinderGeometry(0.68 * MM, 0.72 * MM, 0.24 * MM, 20);
+  const chatonGeom = new THREE2.CylinderGeometry(0.68 * MM, 0.72 * MM, 0.24 * MM, 20);
   chatonGeom.rotateX(Math.PI / 2);
   [-0.59, 0.59].forEach((angOff) => {
     const a = Math.PI * 0.5 + angOff;
     const rx = Math.cos(a) * 6.55 * MM;
     const ry = Math.sin(a) * 6.55 * MM;
-    const chat = new THREE.Mesh(chatonGeom, matTiPolished);
+    const chat = new THREE2.Mesh(chatonGeom, matTiPolished);
     chat.position.set(rx, ry, 3.38 * MM);
-    const rub = new THREE.Mesh(new THREE.CylinderGeometry(0.46 * MM, 0.46 * MM, 0.34 * MM, 20), matRuby);
+    const rub = new THREE2.Mesh(new THREE2.CylinderGeometry(0.46 * MM, 0.46 * MM, 0.34 * MM, 20), matRuby);
     rub.rotation.x = Math.PI / 2;
     rub.position.set(rx, ry, 3.44 * MM);
     dialGroup.add(chat, rub);
   });
-  const botPlaque = new THREE.Mesh(
+  const botPlaque = new THREE2.Mesh(
     makeCurvedArcPlaque(12.2, 15, -Math.PI * 0.5, 0.94, true),
-    new THREE.MeshPhysicalMaterial({
+    new THREE2.MeshPhysicalMaterial({
       color: "#a6abb2",
       map: tex.dialBottomMap,
       metalness: 0.85,
@@ -1790,7 +2085,7 @@ function mountPureWatchAppCore(container, options) {
   );
   botPlaque.position.z = 3.4 * MM;
   dialGroup.add(botPlaque);
-  const plateShape = new THREE.Shape();
+  const plateShape = new THREE2.Shape();
   plateShape.absarc(0, 0, 15.8 * MM, 0, Math.PI * 2, false);
   const plateHoles = [
     [0, -7.8, 4.3],
@@ -1805,20 +2100,20 @@ function mountPureWatchAppCore(container, options) {
     // lower-left wheel window
   ];
   plateHoles.forEach(([hx, hy, hr]) => {
-    const h = new THREE.Path();
+    const h = new THREE2.Path();
     h.absarc(hx * MM, hy * MM, hr * MM, 0, Math.PI * 2, true);
     plateShape.holes.push(h);
   });
-  const plateGeom = new THREE.ExtrudeGeometry(plateShape, {
+  const plateGeom = new THREE2.ExtrudeGeometry(plateShape, {
     depth: 0.42 * MM,
     bevelEnabled: false,
     curveSegments: 48
   });
   plateGeom.translate(0, 0, -0.21 * MM);
-  const mainplate = new THREE.Mesh(plateGeom, matDarkAnthracite);
+  const mainplate = new THREE2.Mesh(plateGeom, matDarkAnthracite);
   mainplate.position.z = 0 * MM;
   movementGroup.add(mainplate);
-  const rearBridgeShape = new THREE.Shape();
+  const rearBridgeShape = new THREE2.Shape();
   rearBridgeShape.absarc(0, 0, 15 * MM, 0, Math.PI * 2, false);
   [
     [0, -7.8, 4.35],
@@ -1828,11 +2123,11 @@ function mountPureWatchAppCore(container, options) {
     [9.85, 1.15, 2.05],
     [0, 10.6, 2.4]
   ].forEach(([hx, hy, hr]) => {
-    const h = new THREE.Path();
+    const h = new THREE2.Path();
     h.absarc(hx * MM, hy * MM, hr * MM, 0, Math.PI * 2, true);
     rearBridgeShape.holes.push(h);
   });
-  const rearBridgeGeom = new THREE.ExtrudeGeometry(rearBridgeShape, {
+  const rearBridgeGeom = new THREE2.ExtrudeGeometry(rearBridgeShape, {
     depth: 0.48 * MM,
     bevelEnabled: true,
     bevelThickness: 0.08 * MM,
@@ -1841,17 +2136,17 @@ function mountPureWatchAppCore(container, options) {
     curveSegments: 48
   });
   rearBridgeGeom.translate(0, 0, -0.24 * MM);
-  const rearBridge = new THREE.Mesh(rearBridgeGeom, matBridgeSilver);
+  const rearBridge = new THREE2.Mesh(rearBridgeGeom, matBridgeSilver);
   rearBridge.position.z = -2.25 * MM;
   movementGroup.add(rearBridge);
-  const klShape = new THREE.Shape();
+  const klShape = new THREE2.Shape();
   klShape.moveTo(-2.7 * MM, -0.58 * MM);
   klShape.quadraticCurveTo(0, -1.1 * MM, 2.7 * MM, -0.58 * MM);
   klShape.absarc(2.7 * MM, 0, 0.58 * MM, -Math.PI / 2, Math.PI / 2, false);
   klShape.quadraticCurveTo(0, 1.05 * MM, -2.7 * MM, 0.58 * MM);
   klShape.absarc(-2.7 * MM, 0, 0.58 * MM, Math.PI / 2, Math.PI * 1.5, false);
   klShape.closePath();
-  const klGeom = new THREE.ExtrudeGeometry(klShape, {
+  const klGeom = new THREE2.ExtrudeGeometry(klShape, {
     depth: 0.52 * MM,
     bevelEnabled: true,
     bevelThickness: 0.07 * MM,
@@ -1859,13 +2154,13 @@ function mountPureWatchAppCore(container, options) {
     bevelSegments: 2
   });
   klGeom.translate(0, 0, -0.26 * MM);
-  const keylessBridge = new THREE.Mesh(klGeom, matBridgeSilver);
+  const keylessBridge = new THREE2.Mesh(klGeom, matBridgeSilver);
   keylessBridge.position.set(4.5 * MM, -1.9 * MM, 2.02 * MM);
   keylessBridge.rotation.z = -0.32;
-  const klScrewGeom = new THREE.CylinderGeometry(0.42 * MM, 0.42 * MM, 0.24 * MM, 16);
+  const klScrewGeom = new THREE2.CylinderGeometry(0.42 * MM, 0.42 * MM, 0.24 * MM, 16);
   klScrewGeom.rotateX(Math.PI / 2);
   [-2.2, 2.2].forEach((off) => {
-    const sc = new THREE.Mesh(klScrewGeom, matTiPolished);
+    const sc = new THREE2.Mesh(klScrewGeom, matTiPolished);
     sc.position.set(off * MM, 0, 0.34 * MM);
     keylessBridge.add(sc);
   });
@@ -1873,7 +2168,7 @@ function mountPureWatchAppCore(container, options) {
   const animatedGears = [];
   const arborSpecs = [];
   const addGearWithArbor = (teeth, mod, thick, spokes, mat, x, y, z, speed, arborTopZ, arborBotZ) => {
-    const g = new THREE.Mesh(makeGearGeometry(teeth, mod, thick, spokes), mat);
+    const g = new THREE2.Mesh(makeGearGeometry(teeth, mod, thick, spokes), mat);
     g.position.set(x * MM, y * MM, z * MM);
     movementGroup.add(g);
     animatedGears.push({ mesh: g, speed });
@@ -1896,9 +2191,9 @@ function mountPureWatchAppCore(container, options) {
   addGearWithArbor(22, 0.24, 0.6, 4, matSteelGear, 9.85, 1.15, -1.2, -0.2 * (38 / 22), 0.2, -2.42);
   addGearWithArbor(30, 0.24, 0.6, 5, matGoldGear, -4.8, 7.2, -1.25, -0.24, 0.2, -2.42);
   addGearWithArbor(26, 0.24, 0.56, 5, matGoldGear, -8.05, 1.32, -1.15, 0.24 * (30 / 26), 0.2, -2.42);
-  const unitArborGeom = new THREE.CylinderGeometry(0.32 * MM, 0.32 * MM, 1, 12);
+  const unitArborGeom = new THREE2.CylinderGeometry(0.32 * MM, 0.32 * MM, 1, 12);
   unitArborGeom.rotateX(Math.PI / 2);
-  const arborsMesh = new THREE.InstancedMesh(unitArborGeom, matTiPolished, arborSpecs.length);
+  const arborsMesh = new THREE2.InstancedMesh(unitArborGeom, matTiPolished, arborSpecs.length);
   arborSpecs.forEach(([ax, ay, z0, z1], i) => {
     const len = Math.max(0.2, z1 - z0) * MM;
     dummy.position.set(ax * MM, ay * MM, (z0 + z1) * 0.5 * MM);
@@ -1911,7 +2206,7 @@ function mountPureWatchAppCore(container, options) {
   arborsMesh.instanceMatrix.needsUpdate = true;
   arborsMesh.computeBoundingSphere();
   movementGroup.add(arborsMesh);
-  const rubyGeom = new THREE.CylinderGeometry(0.46 * MM, 0.46 * MM, 0.36 * MM, 20);
+  const rubyGeom = new THREE2.CylinderGeometry(0.46 * MM, 0.46 * MM, 0.36 * MM, 20);
   rubyGeom.rotateX(Math.PI / 2);
   const rubyCoords = [
     [0, 0, 1.86],
@@ -1925,7 +2220,7 @@ function mountPureWatchAppCore(container, options) {
     [-4.8, 7.2, -2.48],
     [-8.05, 1.32, -2.48]
   ];
-  const rubies = new THREE.InstancedMesh(rubyGeom, matRuby, rubyCoords.length);
+  const rubies = new THREE2.InstancedMesh(rubyGeom, matRuby, rubyCoords.length);
   rubyCoords.forEach(([rx, ry, rz], i) => {
     dummy.position.set(rx * MM, ry * MM, rz * MM);
     dummy.rotation.set(0, 0, 0);
@@ -1935,15 +2230,15 @@ function mountPureWatchAppCore(container, options) {
   rubies.instanceMatrix.needsUpdate = true;
   rubies.computeBoundingSphere();
   movementGroup.add(rubies);
-  const tourbillonPivot = new THREE.Group();
+  const tourbillonPivot = new THREE2.Group();
   tourbillonPivot.position.set(0, -7.8 * MM, 2.05 * MM);
   movementGroup.add(tourbillonPivot);
-  const cageShape = new THREE.Shape();
+  const cageShape = new THREE2.Shape();
   cageShape.absarc(0, 0, 4.18 * MM, 0, Math.PI * 2, false);
   for (let i = 0; i < 3; i++) {
     const a0 = i / 3 * Math.PI * 2 + 0.24;
     const a1 = (i + 1) / 3 * Math.PI * 2 - 0.24;
-    const h = new THREE.Path();
+    const h = new THREE2.Path();
     h.moveTo(Math.cos(a0 + 0.08) * 1.2 * MM, Math.sin(a0 + 0.08) * 1.2 * MM);
     for (let k = 0; k <= 10; k++) {
       const a = a0 + (a1 - a0) * (k / 10);
@@ -1956,7 +2251,7 @@ function mountPureWatchAppCore(container, options) {
     h.closePath();
     cageShape.holes.push(h);
   }
-  const cageGeom = new THREE.ExtrudeGeometry(cageShape, {
+  const cageGeom = new THREE2.ExtrudeGeometry(cageShape, {
     depth: 0.34 * MM,
     bevelEnabled: true,
     bevelThickness: 0.05 * MM,
@@ -1964,19 +2259,19 @@ function mountPureWatchAppCore(container, options) {
     bevelSegments: 2
   });
   cageGeom.translate(0, 0, -0.17 * MM);
-  const lowerCage = new THREE.Mesh(cageGeom, matTiPolished);
+  const lowerCage = new THREE2.Mesh(cageGeom, matTiPolished);
   lowerCage.position.z = -0.34 * MM;
-  const upperCage = new THREE.Mesh(cageGeom, matSteelGear);
+  const upperCage = new THREE2.Mesh(cageGeom, matSteelGear);
   upperCage.position.z = 0.34 * MM;
   tourbillonPivot.add(lowerCage, upperCage);
-  const balancePivot = new THREE.Group();
-  const balRing = new THREE.Mesh(new THREE.TorusGeometry(3 * MM, 0.26 * MM, 12, 48), matGoldGear);
-  const balSpoke = new THREE.Mesh(new THREE.BoxGeometry(6 * MM, 0.24 * MM, 0.18 * MM), matGoldGear);
-  const balSpoke2 = new THREE.Mesh(new THREE.BoxGeometry(6 * MM, 0.24 * MM, 0.18 * MM), matGoldGear);
+  const balancePivot = new THREE2.Group();
+  const balRing = new THREE2.Mesh(new THREE2.TorusGeometry(3 * MM, 0.26 * MM, 12, 48), matGoldGear);
+  const balSpoke = new THREE2.Mesh(new THREE2.BoxGeometry(6 * MM, 0.24 * MM, 0.18 * MM), matGoldGear);
+  const balSpoke2 = new THREE2.Mesh(new THREE2.BoxGeometry(6 * MM, 0.24 * MM, 0.18 * MM), matGoldGear);
   balSpoke2.rotation.z = Math.PI / 2;
-  const balWtGeom = new THREE.CylinderGeometry(0.18 * MM, 0.18 * MM, 0.26 * MM, 10);
+  const balWtGeom = new THREE2.CylinderGeometry(0.18 * MM, 0.18 * MM, 0.26 * MM, 10);
   balWtGeom.rotateZ(Math.PI / 2);
-  const balWeights = new THREE.InstancedMesh(balWtGeom, matGoldGear, 8);
+  const balWeights = new THREE2.InstancedMesh(balWtGeom, matGoldGear, 8);
   for (let i = 0; i < 8; i++) {
     const a = i / 8 * Math.PI * 2;
     dummy.position.set(Math.cos(a) * 3.3 * MM, Math.sin(a) * 3.3 * MM, 0);
@@ -1986,62 +2281,62 @@ function mountPureWatchAppCore(container, options) {
   }
   balWeights.instanceMatrix.needsUpdate = true;
   balWeights.computeBoundingSphere();
-  const coil1 = new THREE.Mesh(new THREE.TorusGeometry(1.15 * MM, 0.055 * MM, 8, 36), matBlued);
-  const coil2 = new THREE.Mesh(new THREE.TorusGeometry(1.65 * MM, 0.05 * MM, 8, 40), matBlued);
-  const coil3 = new THREE.Mesh(new THREE.TorusGeometry(2.15 * MM, 0.048 * MM, 8, 44), matBlued);
+  const coil1 = new THREE2.Mesh(new THREE2.TorusGeometry(1.15 * MM, 0.055 * MM, 8, 36), matBlued);
+  const coil2 = new THREE2.Mesh(new THREE2.TorusGeometry(1.65 * MM, 0.05 * MM, 8, 40), matBlued);
+  const coil3 = new THREE2.Mesh(new THREE2.TorusGeometry(2.15 * MM, 0.048 * MM, 8, 44), matBlued);
   coil1.position.z = 0.08 * MM;
   coil2.position.z = 0.08 * MM;
   coil3.position.z = 0.08 * MM;
   balancePivot.add(balRing, balSpoke, balSpoke2, balWeights, coil1, coil2, coil3);
   tourbillonPivot.add(balancePivot);
-  const tRuby = new THREE.Mesh(rubyGeom, matRuby);
+  const tRuby = new THREE2.Mesh(rubyGeom, matRuby);
   tRuby.position.z = 0.56 * MM;
   tourbillonPivot.add(tRuby);
-  const bScrewGeom = new THREE.CylinderGeometry(0.36 * MM, 0.36 * MM, 0.22 * MM, 16);
+  const bScrewGeom = new THREE2.CylinderGeometry(0.36 * MM, 0.36 * MM, 0.22 * MM, 16);
   bScrewGeom.rotateX(Math.PI / 2);
   for (let i = 0; i < 4; i++) {
     const a = i / 4 * Math.PI * 2 + Math.PI * 0.25;
-    const bs = new THREE.Mesh(bScrewGeom, matBlued);
+    const bs = new THREE2.Mesh(bScrewGeom, matBlued);
     bs.position.set(Math.cos(a) * 3.68 * MM, Math.sin(a) * 3.68 * MM, 0.58 * MM);
     tourbillonPivot.add(bs);
   }
-  const tBackBar = new THREE.Mesh(new THREE.BoxGeometry(9.2 * MM, 1.05 * MM, 0.42 * MM), matBridgeSilver);
+  const tBackBar = new THREE2.Mesh(new THREE2.BoxGeometry(9.2 * MM, 1.05 * MM, 0.42 * MM), matBridgeSilver);
   tBackBar.position.set(0, -7.8 * MM, -2.28 * MM);
-  const tAxisGeom = new THREE.CylinderGeometry(0.36 * MM, 0.36 * MM, 4.9 * MM, 16);
+  const tAxisGeom = new THREE2.CylinderGeometry(0.36 * MM, 0.36 * MM, 4.9 * MM, 16);
   tAxisGeom.rotateX(Math.PI / 2);
-  const tAxisStaff = new THREE.Mesh(tAxisGeom, matTiPolished);
+  const tAxisStaff = new THREE2.Mesh(tAxisGeom, matTiPolished);
   tAxisStaff.position.set(0, -7.8 * MM, 0.1 * MM);
-  const tBackRuby = new THREE.Mesh(rubyGeom, matRuby);
+  const tBackRuby = new THREE2.Mesh(rubyGeom, matRuby);
   tBackRuby.position.set(0, -7.8 * MM, -2.5 * MM);
   movementGroup.add(tBackBar, tAxisStaff, tBackRuby);
-  const hourPipeGeom = new THREE.CylinderGeometry(1.12 * MM, 1.18 * MM, 2.75 * MM, 20);
+  const hourPipeGeom = new THREE2.CylinderGeometry(1.12 * MM, 1.18 * MM, 2.75 * MM, 20);
   hourPipeGeom.rotateX(Math.PI / 2);
-  const hourPipe = new THREE.Mesh(hourPipeGeom, matDarkAnthracite);
+  const hourPipe = new THREE2.Mesh(hourPipeGeom, matDarkAnthracite);
   hourPipe.position.z = 2.95 * MM;
-  const minPipeGeom = new THREE.CylinderGeometry(0.84 * MM, 0.88 * MM, 3.15 * MM, 20);
+  const minPipeGeom = new THREE2.CylinderGeometry(0.84 * MM, 0.88 * MM, 3.15 * MM, 20);
   minPipeGeom.rotateX(Math.PI / 2);
-  const minPipe = new THREE.Mesh(minPipeGeom, matSteelGear);
+  const minPipe = new THREE2.Mesh(minPipeGeom, matSteelGear);
   minPipe.position.z = 3.18 * MM;
-  const secPinGeom = new THREE.CylinderGeometry(0.32 * MM, 0.32 * MM, 3.4 * MM, 16);
+  const secPinGeom = new THREE2.CylinderGeometry(0.32 * MM, 0.32 * MM, 3.4 * MM, 16);
   secPinGeom.rotateX(Math.PI / 2);
-  const secPin = new THREE.Mesh(secPinGeom, matTiPolished);
+  const secPin = new THREE2.Mesh(secPinGeom, matTiPolished);
   secPin.position.z = 3.35 * MM;
-  const hourPivot = new THREE.Group();
+  const hourPivot = new THREE2.Group();
   hourPivot.position.z = 4.22 * MM;
-  hourPivot.add(new THREE.Mesh(makeHandGeom(9.2, 2.2, 1.65, 0.92, 0.26, true), matTiPolished));
-  const hrLume = new THREE.Mesh(makeHandLumeGeom(9.2, 1.65, 0.92, 0.2), matLume);
+  hourPivot.add(new THREE2.Mesh(makeHandGeom(9.2, 2.2, 1.65, 0.92, 0.26, true), matTiPolished));
+  const hrLume = new THREE2.Mesh(makeHandLumeGeom(9.2, 1.65, 0.92, 0.2), matLume);
   hrLume.position.z = 0.05 * MM;
   hourPivot.add(hrLume);
-  const minutePivot = new THREE.Group();
+  const minutePivot = new THREE2.Group();
   minutePivot.position.z = 4.6 * MM;
-  minutePivot.add(new THREE.Mesh(makeHandGeom(13.2, 2.6, 1.38, 0.78, 0.24, true), matTiPolished));
-  const minLume = new THREE.Mesh(makeHandLumeGeom(13.2, 1.38, 0.78, 0.18), matLume);
+  minutePivot.add(new THREE2.Mesh(makeHandGeom(13.2, 2.6, 1.38, 0.78, 0.24, true), matTiPolished));
+  const minLume = new THREE2.Mesh(makeHandLumeGeom(13.2, 1.38, 0.78, 0.18), matLume);
   minLume.position.z = 0.05 * MM;
   minutePivot.add(minLume);
-  const secondPivot = new THREE.Group();
+  const secondPivot = new THREE2.Group();
   secondPivot.position.z = 4.92 * MM;
-  secondPivot.add(new THREE.Mesh(makeHandGeom(14.5, 3.6, 0.3, 0.14, 0.14, false), matOrangeLogo));
-  const centerCap = new THREE.Mesh(new THREE.CylinderGeometry(0.95 * MM, 1.05 * MM, 1 * MM, 24), matTiPolished);
+  secondPivot.add(new THREE2.Mesh(makeHandGeom(14.5, 3.6, 0.3, 0.14, 0.14, false), matOrangeLogo));
+  const centerCap = new THREE2.Mesh(new THREE2.CylinderGeometry(0.95 * MM, 1.05 * MM, 1 * MM, 24), matTiPolished);
   centerCap.rotation.x = Math.PI / 2;
   centerCap.position.z = 4.62 * MM;
   handsGroup.add(hourPipe, minPipe, secPin, hourPivot, minutePivot, secondPivot, centerCap);
@@ -2049,25 +2344,25 @@ function mountPureWatchAppCore(container, options) {
   for (let i = 0; i <= 24; i++) {
     const t = i / 24;
     const r = Math.max(0.01, t * 16.22 * MM);
-    sPts.push(new THREE.Vector2(r, (6.08 - 0.88 * t * t) * MM));
+    sPts.push(new THREE2.Vector2(r, (6.08 - 0.88 * t * t) * MM));
   }
   for (let i = 24; i >= 0; i--) {
     const t = i / 24;
     const r = Math.max(0.01, t * 16.22 * MM);
-    sPts.push(new THREE.Vector2(r, (5.86 - 0.88 * t * t) * MM));
+    sPts.push(new THREE2.Vector2(r, (5.86 - 0.88 * t * t) * MM));
   }
-  const sapphireGeom = new THREE.LatheGeometry(sPts, 72);
+  const sapphireGeom = new THREE2.LatheGeometry(sPts, 72);
   sapphireGeom.rotateX(Math.PI / 2);
-  const sapphireMesh = new THREE.Mesh(sapphireGeom, matSapphire);
+  const sapphireMesh = new THREE2.Mesh(sapphireGeom, matSapphire);
   sapphireMesh.renderOrder = 10;
-  const frontGasket = new THREE.Mesh(new THREE.TorusGeometry(16.16 * MM, 0.19 * MM, 10, 72), matGasket);
+  const frontGasket = new THREE2.Mesh(new THREE2.TorusGeometry(16.16 * MM, 0.19 * MM, 10, 72), matGasket);
   frontGasket.position.z = 5.02 * MM;
   crystalGroup.add(frontGasket, sapphireMesh);
   const cbOuterShape = makeOctagonShape(21.6);
-  const cbInnerHole = new THREE.Path();
+  const cbInnerHole = new THREE2.Path();
   cbInnerHole.absarc(0, 0, 15.6 * MM, 0, Math.PI * 2, true);
   cbOuterShape.holes.push(cbInnerHole);
-  const cbBodyGeom = new THREE.ExtrudeGeometry(cbOuterShape, {
+  const cbBodyGeom = new THREE2.ExtrudeGeometry(cbOuterShape, {
     depth: 2.2 * MM,
     bevelEnabled: true,
     bevelThickness: 0.16 * MM,
@@ -2076,23 +2371,23 @@ function mountPureWatchAppCore(container, options) {
     curveSegments: 64
   });
   cbBodyGeom.translate(0, 0, -1.1 * MM);
-  const cbBody = new THREE.Mesh(cbBodyGeom, matTitanium);
+  const cbBody = new THREE2.Mesh(cbBodyGeom, matTitanium);
   cbBody.position.z = -3.8 * MM;
   casebackGroup.add(cbBody);
-  const ringFaceShape = new THREE.Shape();
+  const ringFaceShape = new THREE2.Shape();
   ringFaceShape.absarc(0, 0, 18.2 * MM, 0, Math.PI * 2, false);
-  const ringFaceHole = new THREE.Path();
+  const ringFaceHole = new THREE2.Path();
   ringFaceHole.absarc(0, 0, 15.5 * MM, 0, Math.PI * 2, true);
   ringFaceShape.holes.push(ringFaceHole);
-  const ringFaceGeom = new THREE.ShapeGeometry(ringFaceShape, 72);
+  const ringFaceGeom = new THREE2.ShapeGeometry(ringFaceShape, 72);
   const rfPos = ringFaceGeom.attributes.position;
   const rfUv = ringFaceGeom.attributes.uv;
   for (let i = 0; i < rfPos.count; i++) {
     rfUv.setXY(i, (rfPos.getX(i) + 18.2 * MM) / (36.4 * MM), (rfPos.getY(i) + 18.2 * MM) / (36.4 * MM));
   }
-  const cbRingFace = new THREE.Mesh(
+  const cbRingFace = new THREE2.Mesh(
     ringFaceGeom,
-    new THREE.MeshPhysicalMaterial({
+    new THREE2.MeshPhysicalMaterial({
       color: "#a6abb2",
       map: tex.casebackRingMap,
       metalness: 0.88,
@@ -2105,26 +2400,26 @@ function mountPureWatchAppCore(container, options) {
   cbRingFace.position.z = -5.09 * MM;
   cbRingFace.rotation.y = Math.PI;
   casebackGroup.add(cbRingFace);
-  const cbTopPlaque = new THREE.Mesh(
-    new THREE.PlaneGeometry(9.6 * MM, 2.9 * MM),
-    new THREE.MeshBasicMaterial({ map: tex.cbTopMap, transparent: true, polygonOffset: true, polygonOffsetFactor: -2 })
+  const cbTopPlaque = new THREE2.Mesh(
+    new THREE2.PlaneGeometry(9.6 * MM, 2.9 * MM),
+    new THREE2.MeshBasicMaterial({ map: tex.cbTopMap, transparent: true, polygonOffset: true, polygonOffsetFactor: -2 })
   );
   cbTopPlaque.position.set(0, 19.75 * MM, -5.12 * MM);
   cbTopPlaque.rotation.y = Math.PI;
   casebackGroup.add(cbTopPlaque);
-  const cbBotPlaque = new THREE.Mesh(
-    new THREE.PlaneGeometry(10.8 * MM, 2.9 * MM),
-    new THREE.MeshBasicMaterial({ map: tex.cbBotMap, transparent: true, polygonOffset: true, polygonOffsetFactor: -2 })
+  const cbBotPlaque = new THREE2.Mesh(
+    new THREE2.PlaneGeometry(10.8 * MM, 2.9 * MM),
+    new THREE2.MeshBasicMaterial({ map: tex.cbBotMap, transparent: true, polygonOffset: true, polygonOffsetFactor: -2 })
   );
   cbBotPlaque.position.set(0, -19.75 * MM, -5.12 * MM);
   cbBotPlaque.rotation.y = Math.PI;
   casebackGroup.add(cbBotPlaque);
-  const cbBossGeom = new THREE.CylinderGeometry(2.05 * MM, 2.15 * MM, 0.55 * MM, 6);
+  const cbBossGeom = new THREE2.CylinderGeometry(2.05 * MM, 2.15 * MM, 0.55 * MM, 6);
   cbBossGeom.rotateX(Math.PI / 2);
-  const backBosses = new THREE.InstancedMesh(cbBossGeom, matDarkAnthracite, 8);
-  const backScrews = new THREE.InstancedMesh(hexScrewGeom, matTiPolished, 8);
+  const backBosses = new THREE2.InstancedMesh(cbBossGeom, matDarkAnthracite, 8);
+  const backScrews = new THREE2.InstancedMesh(hexScrewGeom, matTiPolished, 8);
   OCT_SCREW_DEGS.forEach((deg, i) => {
-    const a = THREE.MathUtils.degToRad(deg);
+    const a = THREE2.MathUtils.degToRad(deg);
     const rx = Math.cos(a) * 19.4 * MM;
     const ry = Math.sin(a) * 19.4 * MM;
     dummy.position.set(rx, ry, -4.85 * MM);
@@ -2141,23 +2436,23 @@ function mountPureWatchAppCore(container, options) {
   backBosses.computeBoundingSphere();
   backScrews.computeBoundingSphere();
   casebackGroup.add(backBosses, backScrews);
-  const backGlass = new THREE.Mesh(new THREE.CylinderGeometry(15.5 * MM, 15.5 * MM, 0.42 * MM, 64), matSapphire);
+  const backGlass = new THREE2.Mesh(new THREE2.CylinderGeometry(15.5 * MM, 15.5 * MM, 0.42 * MM, 64), matSapphire);
   backGlass.rotation.x = Math.PI / 2;
   backGlass.position.z = -4.88 * MM;
   backGlass.renderOrder = 8;
-  const backGasket = new THREE.Mesh(new THREE.TorusGeometry(15.62 * MM, 0.2 * MM, 10, 72), matGasket);
+  const backGasket = new THREE2.Mesh(new THREE2.TorusGeometry(15.62 * MM, 0.2 * MM, 10, 72), matGasket);
   backGasket.position.z = -4.64 * MM;
   casebackGroup.add(backGasket, backGlass);
-  const rotorPivot = new THREE.Group();
+  const rotorPivot = new THREE2.Group();
   rotorPivot.position.set(0, 0.1 * MM, -3.95 * MM);
-  const rotorOuter = new THREE.Shape();
+  const rotorOuter = new THREE2.Shape();
   rotorOuter.moveTo(-12.2 * MM, -1.6 * MM);
   rotorOuter.lineTo(-4.8 * MM, -1.6 * MM);
   rotorOuter.absarc(0, 0, 5 * MM, Math.PI + 0.32, -0.32, true);
   rotorOuter.lineTo(12.2 * MM, -1.6 * MM);
   rotorOuter.absarc(0, 0, 12.2 * MM, -0.13, -Math.PI + 0.13, true);
   rotorOuter.closePath();
-  const rotorWin = new THREE.Path();
+  const rotorWin = new THREE2.Path();
   rotorWin.moveTo(-10.1 * MM, -3.1 * MM);
   rotorWin.lineTo(-4.9 * MM, -3.1 * MM);
   rotorWin.absarc(0, 0, 5.9 * MM, Math.PI + 0.56, -0.56, false);
@@ -2165,7 +2460,7 @@ function mountPureWatchAppCore(container, options) {
   rotorWin.absarc(0, 0, 10.6 * MM, -0.3, -Math.PI + 0.3, true);
   rotorWin.closePath();
   rotorOuter.holes.push(rotorWin);
-  const rotorGeom = new THREE.ExtrudeGeometry(rotorOuter, {
+  const rotorGeom = new THREE2.ExtrudeGeometry(rotorOuter, {
     depth: 0.72 * MM,
     bevelEnabled: true,
     bevelThickness: 0.14 * MM,
@@ -2181,12 +2476,12 @@ function mountPureWatchAppCore(container, options) {
     }
     rUv.needsUpdate = true;
   }
-  rotorPivot.add(new THREE.Mesh(rotorGeom, matRotorOrange));
-  const rimArcShape = new THREE.Shape();
+  rotorPivot.add(new THREE2.Mesh(rotorGeom, matRotorOrange));
+  const rimArcShape = new THREE2.Shape();
   rimArcShape.absarc(0, 0, 12.22 * MM, -0.14, -Math.PI + 0.14, true);
   rimArcShape.absarc(0, 0, 10.95 * MM, -Math.PI + 0.16, -0.16, false);
   rimArcShape.closePath();
-  const rimArcGeom = new THREE.ExtrudeGeometry(rimArcShape, {
+  const rimArcGeom = new THREE2.ExtrudeGeometry(rimArcShape, {
     depth: 0.42 * MM,
     bevelEnabled: true,
     bevelThickness: 0.08 * MM,
@@ -2195,15 +2490,15 @@ function mountPureWatchAppCore(container, options) {
     curveSegments: 56
   });
   rimArcGeom.translate(0, 0, -0.21 * MM);
-  const rimArc = new THREE.Mesh(rimArcGeom, matRotorOrange);
+  const rimArc = new THREE2.Mesh(rimArcGeom, matRotorOrange);
   rimArc.position.z = -0.32 * MM;
   rotorPivot.add(rimArc);
-  const haloShape = new THREE.Shape();
+  const haloShape = new THREE2.Shape();
   haloShape.absarc(0, 0, 4.9 * MM, 0, Math.PI * 2, false);
-  const haloHole = new THREE.Path();
+  const haloHole = new THREE2.Path();
   haloHole.absarc(0, 0, 3.35 * MM, 0, Math.PI * 2, true);
   haloShape.holes.push(haloHole);
-  const haloGeom = new THREE.ExtrudeGeometry(haloShape, {
+  const haloGeom = new THREE2.ExtrudeGeometry(haloShape, {
     depth: 0.65 * MM,
     bevelEnabled: true,
     bevelThickness: 0.12 * MM,
@@ -2212,27 +2507,27 @@ function mountPureWatchAppCore(container, options) {
     curveSegments: 48
   });
   haloGeom.translate(0, 0, -0.325 * MM);
-  rotorPivot.add(new THREE.Mesh(haloGeom, matRotorOrange));
-  const hubCap = new THREE.Mesh(new THREE.CylinderGeometry(3.3 * MM, 3.3 * MM, 0.88 * MM, 36), matTiPolished);
+  rotorPivot.add(new THREE2.Mesh(haloGeom, matRotorOrange));
+  const hubCap = new THREE2.Mesh(new THREE2.CylinderGeometry(3.3 * MM, 3.3 * MM, 0.88 * MM, 36), matTiPolished);
   hubCap.rotation.x = Math.PI / 2;
-  const hubInnerRing = new THREE.Mesh(new THREE.TorusGeometry(2.65 * MM, 0.16 * MM, 10, 36), matDarkAnthracite);
+  const hubInnerRing = new THREE2.Mesh(new THREE2.TorusGeometry(2.65 * MM, 0.16 * MM, 10, 36), matDarkAnthracite);
   hubInnerRing.position.z = -0.45 * MM;
-  const hubSlot = new THREE.Mesh(new THREE.BoxGeometry(1.5 * MM, 0.24 * MM, 0.14 * MM), matDarkCavity);
+  const hubSlot = new THREE2.Mesh(new THREE2.BoxGeometry(1.5 * MM, 0.24 * MM, 0.14 * MM), matDarkCavity);
   hubSlot.position.z = -0.46 * MM;
   rotorPivot.add(hubCap, hubInnerRing, hubSlot);
   for (let i = 0; i < 3; i++) {
     const a = i / 3 * Math.PI * 2 + 0.52;
-    const hr = new THREE.Mesh(rubyGeom, matRuby);
+    const hr = new THREE2.Mesh(rubyGeom, matRuby);
     hr.position.set(Math.cos(a) * 1.55 * MM, Math.sin(a) * 1.55 * MM, -0.46 * MM);
     rotorPivot.add(hr);
   }
-  const rotorN = new THREE.Mesh(makeNiapolorNGeometry(9.2, 5.75, 0.62), matOrangeLogo);
+  const rotorN = new THREE2.Mesh(makeNiapolorNGeometry(9.2, 5.75, 0.62), matOrangeLogo);
   rotorN.position.set(0, -7.8 * MM, -0.42 * MM);
   rotorN.rotation.y = Math.PI;
   rotorPivot.add(rotorN);
   casebackGroup.add(rotorPivot);
-  const strapTop = new THREE.Group();
-  const strapBot = new THREE.Group();
+  const strapTop = new THREE2.Group();
+  const strapBot = new THREE2.Group();
   strapGroup.add(strapTop, strapBot);
   const STRAP_LEN_TOP = 42;
   const STRAP_LEN_BOT = 56;
@@ -2240,16 +2535,16 @@ function mountPureWatchAppCore(container, options) {
     [1, STRAP_LEN_TOP, strapTop],
     [-1, STRAP_LEN_BOT, strapBot]
   ].forEach(([s, lenMm, grp]) => {
-    const strap = new THREE.Mesh(makeStrapHalfGeom(s, lenMm), matRubber);
+    const strap = new THREE2.Mesh(makeStrapHalfGeom(s, lenMm), matRubber);
     strap.castShadow = true;
     strap.receiveShadow = true;
     grp.add(strap);
-    const centerWeave = new THREE.Mesh(
+    const centerWeave = new THREE2.Mesh(
       makeStrapWeavePanelGeom(s, lenMm, 0.04, 0.44, 0, 0.34, 0.28),
       matWeave
     );
     grp.add(centerWeave);
-    const sideWeave = new THREE.Mesh(
+    const sideWeave = new THREE2.Mesh(
       makeStrapWeavePanelGeom(s, lenMm, 0.04, s === -1 ? 0.92 : 0.88, 0.5, 0.8, 0.14),
       matWeave
     );
@@ -2257,13 +2552,13 @@ function mountPureWatchAppCore(container, options) {
     if (s === 1) {
       const fN = evalStrapFrame(1, 0.15, lenMm);
       const lift = fN.thick * 0.5 + 0.34 * MM;
-      const sn = new THREE.Mesh(makeNiapolorNGeometry(6.2, 3.9, 0.46), matOrangeLogo);
+      const sn = new THREE2.Mesh(makeNiapolorNGeometry(6.2, 3.9, 0.46), matOrangeLogo);
       sn.position.set(0, fN.by + fN.ny * lift, fN.bz + fN.nz * lift);
       sn.rotation.x = -fN.a;
       grp.add(sn);
     }
   });
-  const claspShape = new THREE.Shape();
+  const claspShape = new THREE2.Shape();
   claspShape.moveTo(-10.8 * MM, -9.6 * MM);
   claspShape.lineTo(10.8 * MM, -9.6 * MM);
   claspShape.lineTo(12.2 * MM, -5.8 * MM);
@@ -2273,14 +2568,14 @@ function mountPureWatchAppCore(container, options) {
   claspShape.lineTo(-12.2 * MM, 5.8 * MM);
   claspShape.lineTo(-12.2 * MM, -5.8 * MM);
   claspShape.closePath();
-  const claspSlot = new THREE.Path();
+  const claspSlot = new THREE2.Path();
   claspSlot.moveTo(-4.8 * MM, 6.8 * MM);
   claspSlot.lineTo(4.8 * MM, 6.8 * MM);
   claspSlot.lineTo(4.8 * MM, 8.4 * MM);
   claspSlot.lineTo(-4.8 * MM, 8.4 * MM);
   claspSlot.closePath();
   claspShape.holes.push(claspSlot);
-  const claspGeom = new THREE.ExtrudeGeometry(claspShape, {
+  const claspGeom = new THREE2.ExtrudeGeometry(claspShape, {
     depth: 5.2 * MM,
     bevelEnabled: true,
     bevelThickness: 0.3 * MM,
@@ -2288,17 +2583,17 @@ function mountPureWatchAppCore(container, options) {
     bevelSegments: 3
   });
   claspGeom.translate(0, 0, -2.6 * MM);
-  const claspBody = new THREE.Mesh(claspGeom, matTitanium);
+  const claspBody = new THREE2.Mesh(claspGeom, matTitanium);
   claspBody.castShadow = true;
   claspGroup.add(claspBody);
-  const pusherShape = new THREE.Shape();
+  const pusherShape = new THREE2.Shape();
   pusherShape.moveTo(-2.3 * MM, -1.25 * MM);
   pusherShape.lineTo(2.3 * MM, -1.25 * MM);
   pusherShape.quadraticCurveTo(2.65 * MM, 0, 2.3 * MM, 1.25 * MM);
   pusherShape.lineTo(-2.3 * MM, 1.25 * MM);
   pusherShape.quadraticCurveTo(-2.65 * MM, 0, -2.3 * MM, -1.25 * MM);
   pusherShape.closePath();
-  const pusherGeom = new THREE.ExtrudeGeometry(pusherShape, {
+  const pusherGeom = new THREE2.ExtrudeGeometry(pusherShape, {
     depth: 1.5 * MM,
     bevelEnabled: true,
     bevelThickness: 0.16 * MM,
@@ -2307,27 +2602,27 @@ function mountPureWatchAppCore(container, options) {
   });
   pusherGeom.translate(0, 0, -0.75 * MM);
   [-12.6, 12.6].forEach((px) => {
-    const collar = new THREE.Mesh(new THREE.BoxGeometry(0.9 * MM, 5.6 * MM, 3.3 * MM), matDarkAnthracite);
+    const collar = new THREE2.Mesh(new THREE2.BoxGeometry(0.9 * MM, 5.6 * MM, 3.3 * MM), matDarkAnthracite);
     collar.position.set((px > 0 ? 12.05 : -12.05) * MM, 0, 0);
-    const pusher = new THREE.Mesh(pusherGeom, matTiPolished);
+    const pusher = new THREE2.Mesh(pusherGeom, matTiPolished);
     pusher.rotation.y = Math.PI / 2;
     pusher.position.set(px * MM, 0, 0);
     claspGroup.add(collar, pusher);
   });
-  const hingePinGeom = new THREE.CylinderGeometry(0.58 * MM, 0.58 * MM, 21.6 * MM, 16);
+  const hingePinGeom = new THREE2.CylinderGeometry(0.58 * MM, 0.58 * MM, 21.6 * MM, 16);
   hingePinGeom.rotateZ(Math.PI / 2);
   [-9.3, 9.3].forEach((hy) => {
-    const pin = new THREE.Mesh(hingePinGeom, matSteelGear);
+    const pin = new THREE2.Mesh(hingePinGeom, matSteelGear);
     pin.position.set(0, hy * MM, 2.1 * MM);
     claspGroup.add(pin);
   });
-  const bladeShape = new THREE.Shape();
+  const bladeShape = new THREE2.Shape();
   bladeShape.moveTo(-1.35 * MM, 0);
   bladeShape.lineTo(1.35 * MM, 0);
   bladeShape.lineTo(1.22 * MM, 18.6 * MM);
   bladeShape.lineTo(-1.22 * MM, 18.6 * MM);
   bladeShape.closePath();
-  const bladeGeom = new THREE.ExtrudeGeometry(bladeShape, {
+  const bladeGeom = new THREE2.ExtrudeGeometry(bladeShape, {
     depth: 0.65 * MM,
     bevelEnabled: true,
     bevelThickness: 0.08 * MM,
@@ -2336,17 +2631,17 @@ function mountPureWatchAppCore(container, options) {
   });
   bladeGeom.translate(0, 0, -0.325 * MM);
   [-4.4, 4.4].forEach((bx) => {
-    const blade = new THREE.Mesh(bladeGeom, matTiPolished);
+    const blade = new THREE2.Mesh(bladeGeom, matTiPolished);
     blade.position.set(bx * MM, -9.3 * MM, 2.15 * MM);
     claspGroup.add(blade);
   });
-  const foldArm = new THREE.Mesh(new THREE.BoxGeometry(10.8 * MM, 7.6 * MM, 0.72 * MM), matTitanium);
+  const foldArm = new THREE2.Mesh(new THREE2.BoxGeometry(10.8 * MM, 7.6 * MM, 0.72 * MM), matTitanium);
   foldArm.position.set(0, 12.6 * MM, 3.1 * MM);
   foldArm.rotation.x = 0.28;
   claspGroup.add(foldArm);
-  const claspPlaque = new THREE.Mesh(
-    new THREE.PlaneGeometry(18.6 * MM, 14.4 * MM),
-    new THREE.MeshPhysicalMaterial({
+  const claspPlaque = new THREE2.Mesh(
+    new THREE2.PlaneGeometry(18.6 * MM, 14.4 * MM),
+    new THREE2.MeshPhysicalMaterial({
       color: "#a6abb2",
       map: tex.claspMap,
       metalness: 0.85,
@@ -2364,7 +2659,10 @@ function mountPureWatchAppCore(container, options) {
   const claspBaseZ = claspFrame.bz;
   claspGroup.position.set(0, claspBaseY, claspBaseZ);
   claspGroup.rotation.x = claspFrame.a;
-  let lang = "ar";
+  const caliber = new MechanicalCaliber(true);
+  const prReadoutEl = document.createElement("span");
+  prReadoutEl.style.cssText = 'font-size:11px;color:#FF9233;font-family:"JetBrains Mono",monospace;padding:3px 7px;border-radius:6px;background:rgba(10,10,12,0.85);border:1px solid rgba(255,146,51,0.28);white-space:nowrap;';
+  let lang = options?.initialLang ?? "ar";
   let isPlaying = true;
   let exploded = false;
   let explodeProgress = 0;
@@ -2375,8 +2673,8 @@ function mountPureWatchAppCore(container, options) {
   let autoRotate = false;
   let dockCollapsed = false;
   let camTransition = false;
-  const camGoalPos = new THREE.Vector3(0, 0.3, Math.min(30, initDist));
-  const camGoalTarget = new THREE.Vector3(0, -0.25, 0);
+  const camGoalPos = new THREE2.Vector3(0, 0.3, Math.min(30, initDist));
+  const camGoalTarget = new THREE2.Vector3(0, -0.25, 0);
   controls.addEventListener("start", () => {
     camTransition = false;
   });
@@ -2451,7 +2749,21 @@ function mountPureWatchAppCore(container, options) {
   const langBtn = mkBtn("EN", true);
   const rotBtn = mkBtn("Auto-Rotate", true);
   const dlBtn = mkBtn("HTML", true);
-  topRight.append(clockEl, rotBtn, dlBtn, langBtn);
+  if (options?.onSwitchModel) {
+    const am03Btn = mkBtn("AM-03", true);
+    am03Btn.style.borderColor = "rgba(18,184,106,0.55)";
+    am03Btn.style.color = "#12b86a";
+    am03Btn.onmouseenter = () => {
+      am03Btn.style.borderColor = "#12b86a";
+    };
+    am03Btn.onmouseleave = () => {
+      am03Btn.style.borderColor = "rgba(18,184,106,0.55)";
+    };
+    am03Btn.onclick = () => options.onSwitchModel?.("am03", lang);
+    topRight.append(clockEl, am03Btn, rotBtn, dlBtn, langBtn);
+  } else {
+    topRight.append(clockEl, rotBtn, dlBtn, langBtn);
+  }
   hudTop.append(brandBox, topRight);
   const dockWrap = document.createElement("div");
   dockWrap.className = "niap-dock";
@@ -2519,15 +2831,23 @@ function mountPureWatchAppCore(container, options) {
       const slider = document.createElement("input");
       slider.type = "range";
       slider.min = "0.2";
-      slider.max = "8";
+      slider.max = "12";
       slider.step = "0.2";
       slider.value = String(simSpeed);
-      slider.style.cssText = "accent-color:#FF8C42;width:150px;";
+      slider.style.cssText = "accent-color:#FF8C42;width:130px;";
       slider.oninput = () => {
         simSpeed = parseFloat(slider.value);
         lbl.textContent = `${UI_COPY[lang].speed}: ${simSpeed.toFixed(1)}x`;
       };
-      subPop.append(lbl, slider);
+      const windBtn = mkBtn(lang === "ar" ? "\u062A\u0639\u0628\u0626\u0629 \u0627\u0644\u062A\u0627\u062C" : "Wind Crown", true);
+      windBtn.onclick = () => caliber.windCrown(1.4);
+      const shakeBtn = mkBtn(lang === "ar" ? "\u0647\u0632 \u0627\u0644\u062F\u0648\u0651\u0627\u0631" : "Shake Rotor", true);
+      shakeBtn.onclick = () => caliber.shakeRotor(1.3);
+      const drainBtn = mkBtn(lang === "ar" ? "\u062A\u0641\u0631\u064A\u063A" : "Drain", true);
+      drainBtn.onclick = () => caliber.drainReserve();
+      const snap = caliber.getSnapshot();
+      prReadoutEl.textContent = `PR ${Math.round(snap.powerReserve * 100)}% \xB7 ${Math.round(snap.amplitudeDeg)}\xB0 \xB7 ${snap.beatHz.toFixed(1)}Hz`;
+      subPop.append(lbl, slider, windBtn, shakeBtn, drainBtn, prReadoutEl);
     } else {
       subPop.style.display = "none";
     }
@@ -2586,32 +2906,48 @@ function mountPureWatchAppCore(container, options) {
   };
   pauseBtn.onclick = () => {
     isPlaying = !isPlaying;
+    caliber.setPaused(!isPlaying);
     syncLabels();
   };
   cinemaBtn.onclick = () => {
     options?.onOpenCinema?.(lang);
   };
   syncLabels();
+  const am01Stage = (p, a, b) => {
+    const t = THREE2.MathUtils.clamp((p - a) / Math.max(1e-3, b - a), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
   const applyExplode = (p) => {
-    crystalGroup.position.z = 42 * MM * p;
-    bezelGroup.position.z = 30 * MM * p;
-    handsGroup.position.z = 21 * MM * p;
-    dialGroup.position.z = 13 * MM * p;
-    movementGroup.position.z = 4 * MM * p;
+    const sCrown = am01Stage(p, 0, 0.34);
+    const sSpringBars = am01Stage(p, 0.04, 0.32);
+    const sStraps = am01Stage(p, 0.24, 0.58);
+    const sCrystal = am01Stage(p, 0.14, 0.46);
+    const sBezel = am01Stage(p, 0.24, 0.58);
+    const sCaseback = am01Stage(p, 0.16, 0.52);
+    const sHands = am01Stage(p, 0.42, 0.74);
+    const sDial = am01Stage(p, 0.52, 0.84);
+    const sMove = am01Stage(p, 0.62, 0.96);
+    crystalGroup.position.z = 46 * MM * sCrystal;
+    bezelGroup.position.z = 33 * MM * sBezel;
+    handsGroup.position.z = 23 * MM * sHands;
+    dialGroup.position.z = 14 * MM * sDial;
+    movementGroup.position.z = 4.5 * MM * sMove;
     caseGroup.position.z = 0;
-    casebackGroup.position.z = -20 * MM * p;
-    crownGroup.position.x = 18 * MM * p;
-    springBarTop.position.y = 22.8 * MM + 8.5 * MM * p;
-    springBarBot.position.y = -22.8 * MM - 8.5 * MM * p;
-    strapTop.position.y = 18 * MM * p;
-    strapBot.position.y = -18 * MM * p;
-    claspGroup.position.y = claspBaseY - 18 * MM * p;
-    claspGroup.position.z = claspBaseZ - 10 * MM * p;
+    casebackGroup.position.z = -24 * MM * sCaseback;
+    crownGroup.position.x = 20 * MM * sCrown;
+    springBarTop.position.x = 28 * MM * sSpringBars;
+    springBarTop.position.y = 22.8 * MM;
+    springBarBot.position.x = -28 * MM * sSpringBars;
+    springBarBot.position.y = -22.8 * MM;
+    strapTop.position.y = 18 * MM * sStraps;
+    strapBot.position.y = -18 * MM * sStraps;
+    claspGroup.position.y = claspBaseY - 18 * MM * sStraps;
+    claspGroup.position.z = claspBaseZ - 10 * MM * sStraps;
   };
   let directorActive = false;
   let directorVirtualSec = 10 * 3600 + 10 * 60 + 30;
   let directorBeatPhase = 0;
-  const projVec = new THREE.Vector3();
+  const projVec = new THREE2.Vector3();
   const DIR_SCALE = 2.45;
   const onResize = () => {
     const w = Math.max(1, viewport.clientWidth || window.innerWidth);
@@ -2723,7 +3059,6 @@ function mountPureWatchAppCore(container, options) {
   let rafId = 0;
   let lastNow = performance.now();
   let lastClock = 0;
-  let beatPhase = 0;
   let disposed = false;
   const tick = (now) => {
     if (disposed) return;
@@ -2731,28 +3066,44 @@ function mountPureWatchAppCore(container, options) {
     const dt = Math.min(0.05, Math.max(1e-3, (now - lastNow) / 1e3));
     lastNow = now;
     if (directorActive) return;
-    const d = /* @__PURE__ */ new Date();
-    if (now - lastClock > 200) {
+    caliber.setGravityTilt(Math.atan2(camera.position.x, Math.max(0.5, Math.abs(camera.position.z))));
+    const snap = caliber.step(dt, simSpeed);
+    secondPivot.rotation.z = snap.secondsAngle;
+    minutePivot.rotation.z = snap.minuteAngle;
+    hourPivot.rotation.z = snap.hourAngle;
+    tourbillonPivot.rotation.z = snap.secondsAngle;
+    balancePivot.rotation.z = snap.balanceAngle;
+    rotorPivot.rotation.z = snap.rotorAngle;
+    crownPivot.rotation.x = snap.crownAngle;
+    if (animatedGears.length >= 10) {
+      const zCenter = snap.secondsAngle * (16 / 34);
+      const zG1 = -zCenter * (34 / 30);
+      animatedGears[0].mesh.rotation.z = zCenter;
+      animatedGears[1].mesh.rotation.z = zG1;
+      animatedGears[2].mesh.rotation.z = -zG1 * (30 / 24);
+      animatedGears[3].mesh.rotation.z = -zG1 * (30 / 24);
+      const zBTop = -zCenter * (34 / 38);
+      animatedGears[4].mesh.rotation.z = zBTop;
+      animatedGears[5].mesh.rotation.z = -zBTop * (38 / 28);
+      const zBack1 = snap.barrelAngle;
+      animatedGears[6].mesh.rotation.z = zBack1;
+      animatedGears[7].mesh.rotation.z = -zBack1 * (38 / 22);
+      const zBack3 = -snap.barrelAngle * (38 / 30);
+      animatedGears[8].mesh.rotation.z = zBack3;
+      animatedGears[9].mesh.rotation.z = -zBack3 * (30 / 26);
+    }
+    if (now - lastClock > 120) {
       lastClock = now;
-      clockEl.textContent = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+      const totalSec = -snap.hourAngle / (Math.PI * 2) * 43200 % 43200;
+      const hh = Math.floor(totalSec / 3600) % 12 || 12;
+      const mm = Math.floor(totalSec % 3600 / 60);
+      const ss = Math.floor(totalSec % 60);
+      clockEl.textContent = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+      const pr = Math.round(snap.powerReserve * 100);
+      prReadoutEl.textContent = `PR ${pr}% \xB7 ${Math.round(snap.amplitudeDeg)}\xB0 \xB7 ${snap.beatHz.toFixed(1)}Hz`;
+      prReadoutEl.style.color = pr < 12 ? "#ff6a4a" : "#FF9233";
     }
-    if (isPlaying) {
-      const s = d.getSeconds() + d.getMilliseconds() / 1e3;
-      const m = d.getMinutes() + s / 60;
-      const h = d.getHours() % 12 + m / 60;
-      secondPivot.rotation.z = -(s / 60) * Math.PI * 2;
-      minutePivot.rotation.z = -(m / 60) * Math.PI * 2;
-      hourPivot.rotation.z = -(h / 12) * Math.PI * 2;
-      tourbillonPivot.rotation.z -= 0.45 * simSpeed * dt;
-      beatPhase += dt * 4 * Math.PI * Math.min(2.5, Math.sqrt(simSpeed));
-      balancePivot.rotation.z = Math.sin(beatPhase) * 1.45;
-      rotorPivot.rotation.z = Math.sin(now * 5e-4 * simSpeed) * 0.52;
-      animatedGears.forEach((g) => {
-        g.mesh.rotation.z += g.speed * simSpeed * dt;
-      });
-      crownPivot.rotation.x = simSpeed > 1.5 ? Math.sin(now * 2e-3) * 0.03 : 0;
-    }
-    explodeProgress = THREE.MathUtils.lerp(explodeProgress, explodeTarget, 1 - Math.exp(-6 * dt));
+    explodeProgress = THREE2.MathUtils.lerp(explodeProgress, explodeTarget, 1 - Math.exp(-6 * dt));
     applyExplode(explodeProgress);
     if (camTransition) {
       const k = 1 - Math.exp(-5.5 * dt);
@@ -2799,7 +3150,8 @@ function mountPureWatchAppCore(container, options) {
   };
 }
 
-mountPureWatchApp(document.getElementById('root'));
-    </script>
+const _c = document.getElementById("app") || document.body;
+mountPureWatchApp(_c);
+</script>
   </body>
 </html>
